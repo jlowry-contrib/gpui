@@ -1,12 +1,9 @@
 //! The `#[repr(C)]` uniform records the shaders read, laid out as `shaders.wgsl` declares
 //! them. The instance records are gpui's own scene types (`gpui::Quad` and the rest); the
 //! test below checks both against naga's layout of the same WGSL.
-#![allow(
-    dead_code,
-    reason = "the renderer that uploads these records is not written yet; the test reads them"
-)]
 
 use bytemuck::{Pod, Zeroable};
+#[cfg(test)]
 use gpui::{Bounds, ScaledPixels};
 
 // From gpui_renderer_wgpu::wgpu_renderer::GlobalParams
@@ -22,7 +19,11 @@ pub(crate) struct GlobalParams {
     pub(crate) pad: u32,
 }
 
+// The surfaces path (`PaintSurface`, macOS video frames) isn't ported, so its records
+// exist only for the layout test, which keeps them matching the WGSL for when it is.
+
 // From gpui_renderer_wgpu::wgpu_renderer::PodBounds
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct PodBounds {
@@ -30,6 +31,7 @@ pub(crate) struct PodBounds {
     pub(crate) size: [f32; 2],
 }
 
+#[cfg(test)]
 impl From<Bounds<ScaledPixels>> for PodBounds {
     fn from(bounds: Bounds<ScaledPixels>) -> Self {
         Self {
@@ -40,6 +42,7 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 }
 
 // From gpui_renderer_wgpu::wgpu_renderer::SurfaceParams
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct SurfaceParams {

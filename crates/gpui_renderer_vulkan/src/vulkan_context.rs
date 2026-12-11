@@ -112,9 +112,11 @@ pub struct VulkanContext {
 /// The loader, the instance and its debug messenger, destroyed when the last context on
 /// them goes.
 ///
-/// Contexts share it across a device loss rather than each opening an instance: NVIDIA's
-/// driver (580.196.07, here) crashes in `vkAcquireNextImageKHR` on a new instance's
-/// swapchain once an older instance on the same `wl_display` is destroyed.
+/// Contexts share it across a device loss rather than each opening an instance: with
+/// NVIDIA's driver (580.196.07, here), destroying an instance that ever made a Wayland
+/// surface crashes the next `vkAcquireNextImageKHR`, `vkQueuePresentKHR` or
+/// `vkGetPhysicalDeviceSurfaceSupportKHR` of any other instance in the process (VULKAN.md,
+/// "Known limitations").
 struct InstanceOwner {
     entry: ash::Entry,
     instance: ash::Instance,
