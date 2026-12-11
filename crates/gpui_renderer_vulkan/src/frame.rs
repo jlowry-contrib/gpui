@@ -2,12 +2,6 @@
 //! and the values kept alive until its fence (painters drawn in its frame, upload buffers
 //! grown away from). A slot is reused only once its fence has signalled, so with
 //! `FRAMES_IN_FLIGHT` slots the CPU records at most that many frames ahead of the GPU.
-#![allow(
-    dead_code,
-    reason = "the renderer that draws through the frame slots is not written yet; the tests \
-              use them"
-)]
-
 use anyhow::{Context as _, Result};
 use ash::vk;
 use std::any::Any;
@@ -31,6 +25,8 @@ pub(crate) struct FrameSlots {
     next: usize,
     /// The slot between `begin` and `submit`.
     recording: Option<usize>,
+    /// How many frames reached the queue.
+    submitted: u64,
 }
 
 struct Slot {
@@ -51,6 +47,7 @@ pub(crate) struct FrameSlot<'a> {
     /// The slot's command buffer, begun.
     pub(crate) command_buffer: vk::CommandBuffer,
     /// The fence the frame's submission signals.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests"))]
     pub(crate) fence: vk::Fence,
     /// The slot's upload area, reset.
     pub(crate) uploads: &'a mut UploadArea,
@@ -72,6 +69,7 @@ impl FrameSlots {
             slots: Vec::with_capacity(FRAMES_IN_FLIGHT),
             next: 0,
             recording: None,
+            submitted: 0,
         };
         // On an error, dropping `frame_slots` destroys the slots made so far.
         for _ in 0..FRAMES_IN_FLIGHT {
@@ -79,6 +77,27 @@ impl FrameSlots {
             frame_slots.slots.push(slot);
         }
         Ok(frame_slots)
+    }
+
+    /// Waits for the last frame of the slot the next `begin` uses, and returns the slot's
+    /// index. The window renderer waits before it acquires an image with the slot's
+    /// semaphore, which that frame waited on.
+    pub(crate) fn wait_for_next(&mut self) -> Result<usize> {
+        let index = self.next;
+        let slot = &mut self.slots[index];
+        if slot.in_flight {
+            // SAFETY: the fence belongs to this device and a submission will signal it.
+            unsafe { self.device.wait_for_fences(&[slot.fence], true, u64::MAX) }
+                .context("waiting for a frame slot's fence")?;
+            slot.in_flight = false;
+        }
+        Ok(index)
+    }
+
+    /// How many frames have reached the queue: a frame whose count didn't change was never
+    /// submitted, so it waited on none of its semaphores.
+    pub(crate) fn submitted(&self) -> u64 {
+        self.submitted
     }
 
     /// Starts the next slot's frame: waits for the slot's last frame to finish, drops what
@@ -153,6 +172,7 @@ impl FrameSlots {
         unsafe { device.queue_submit2(self.queue, &[submit], slot.fence) }
             .context("submitting a frame")?;
         slot.in_flight = true;
+        self.submitted += 1;
         self.next = (index + 1) % self.slots.len();
         Ok(())
     }

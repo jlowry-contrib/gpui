@@ -2535,6 +2535,10 @@ dependencies = [
  "log",
  "naga",
  "parking_lot",
+ "raw-window-handle",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

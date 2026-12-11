@@ -30,6 +30,7 @@ gpui_util.workspace = true
 image = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
+raw-window-handle.workspace = true
 
 [build-dependencies]
 # Translates upstream's WGSL into SPIR-V at build time; never a runtime dependency.
@@ -49,3 +50,9 @@ image.workspace = true
 # The layout test reads the same WGSL's struct layouts; the custom-paint tests translate
 # their painters' WGSL to SPIR-V.
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
+# The window renderer's tests draw into a real Wayland window (skipped without a session),
+# with the versions `gpui_platform_linux` takes; `client_system` gives the `wl_display`
+# pointer Vulkan's surface needs.
+wayland-backend = { version = "0.3.15", features = ["client_system"] }
+wayland-client = "0.31.11"
+wayland-protocols = { version = "0.32.9", features = ["client"] }

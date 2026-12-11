@@ -7,6 +7,7 @@ use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::ManuallyDrop;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,10 +41,12 @@ pub(crate) struct DeviceSummary {
 /// The indices of the devices the renderer can use, best first: the compositor's device,
 /// then discrete before integrated before other before virtual before CPU (lavapipe), then
 /// the order the driver listed them in. Devices below Vulkan 1.3, without a graphics queue,
-/// or unable to present to Wayland when that's needed are left out.
+/// or unable to present to Wayland when that's needed are left out, and CPU devices too
+/// when `reject_software` is set (a recovery, as `WgpuContext::new_rejecting_software`).
 pub(crate) fn rank_devices(
     devices: &[DeviceSummary],
     hint: Option<&CompositorGpuHint>,
+    reject_software: bool,
 ) -> Vec<usize> {
     let mut ranked: Vec<usize> = (0..devices.len())
         .filter(|&index| {
@@ -51,6 +54,7 @@ pub(crate) fn rank_devices(
             is_vulkan_1_3(device.api_version)
                 && device.has_graphics_queue
                 && device.can_present_wayland
+                && !(reject_software && device.device_type == vk::PhysicalDeviceType::CPU)
         })
         .collect();
     // From gpui_renderer_wgpu::wgpu_context::WgpuContext::sort_adapters, without the
@@ -84,12 +88,11 @@ fn is_vulkan_1_3(api_version: u32) -> bool {
 ///
 /// Dropping it waits for the device to go idle and destroys everything, unless an
 /// allocator handle from [`VulkanContext::allocator`] is still held: then the device and
-/// instance are left alive (and leaked), so that handle's frees stay valid.
+/// instance are left alive (and leaked), so that handle's frees stay valid. A context that
+/// replaced another after a device loss shares its instance, which goes with the last of
+/// them.
 pub struct VulkanContext {
-    entry: ash::Entry,
-    instance: ash::Instance,
-    debug_messenger: Option<DebugMessenger>,
-    validation_errors: Arc<AtomicU64>,
+    instance: Arc<InstanceOwner>,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue_family_index: u32,
@@ -98,11 +101,56 @@ pub struct VulkanContext {
     dual_source_blending: bool,
     gpu_specs: gpui::GpuSpecs,
     device_generation: u64,
+    /// Set once a renderer meets `VK_ERROR_DEVICE_LOST`; shared with every renderer on the
+    /// device, so each sees the loss and recovers.
+    device_lost: Arc<AtomicBool>,
+    /// Contexts this one replaced after a device loss, kept until no renderer holds their
+    /// allocator any more, so their devices are destroyed rather than leaked.
+    retired: Vec<VulkanContext>,
+}
+
+/// The loader, the instance and its debug messenger, destroyed when the last context on
+/// them goes.
+///
+/// Contexts share it across a device loss rather than each opening an instance: NVIDIA's
+/// driver (580.196.07, here) crashes in `vkAcquireNextImageKHR` on a new instance's
+/// swapchain once an older instance on the same `wl_display` is destroyed.
+struct InstanceOwner {
+    entry: ash::Entry,
+    instance: ash::Instance,
+    debug_messenger: Option<DebugMessenger>,
+    /// The messenger's user data, kept alive with it; tests read it.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "kept alive for the messenger, which counts into it"
+        )
+    )]
+    validation_errors: Arc<AtomicU64>,
+    /// Whether the instance has the Wayland surface extensions, and its devices the
+    /// swapchain extension.
+    supports_wayland: bool,
 }
 
 struct DebugMessenger {
     loader: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
+}
+
+impl Drop for InstanceOwner {
+    fn drop(&mut self) {
+        if let Some(debug) = self.debug_messenger.take() {
+            // SAFETY: the messenger belongs to this instance and is destroyed once.
+            unsafe {
+                debug
+                    .loader
+                    .destroy_debug_utils_messenger(debug.messenger, None)
+            };
+        }
+        // SAFETY: every context on the instance, and so every child of it, is gone.
+        unsafe { self.instance.destroy_instance(None) };
+    }
 }
 
 /// Each context gets the next generation, so a resource made on an older device can tell.
@@ -115,6 +163,95 @@ impl VulkanContext {
     /// In debug builds, `GPUI_VULKAN_VALIDATION=1` turns on the Khronos validation layer,
     /// with synchronization validation, and logs its messages at `warn`.
     pub fn new(compositor_gpu: Option<&CompositorGpuHint>, needs_wayland: bool) -> Result<Self> {
+        // Without the display, every device is taken as able to present; a window renderer
+        // checks its surface's support before using the context.
+        Self::open(compositor_gpu, needs_wayland, None, false)
+    }
+
+    /// Opens a context for Wayland windows on `display`, a live `wl_display`: only a device
+    /// whose queue can present to it is chosen. `reject_software` leaves CPU devices out,
+    /// as a recovery does.
+    pub(crate) fn new_for_wayland(
+        compositor_gpu: Option<&CompositorGpuHint>,
+        display: NonNull<c_void>,
+        reject_software: bool,
+    ) -> Result<Self> {
+        Self::open(compositor_gpu, true, Some(display), reject_software)
+    }
+
+    /// As [`VulkanContext::new_for_wayland`], on `self`'s instance: the device chosen and
+    /// opened again, after `self`'s was lost.
+    pub(crate) fn reopen_for_wayland(
+        &self,
+        compositor_gpu: Option<&CompositorGpuHint>,
+        display: NonNull<c_void>,
+        reject_software: bool,
+    ) -> Result<Self> {
+        if !self.instance.supports_wayland {
+            bail!("the GPU context was opened without Wayland support");
+        }
+        Self::open_on(
+            Arc::clone(&self.instance),
+            compositor_gpu,
+            Some(display),
+            reject_software,
+        )
+    }
+
+    fn open(
+        compositor_gpu: Option<&CompositorGpuHint>,
+        needs_wayland: bool,
+        wayland_display: Option<NonNull<c_void>>,
+        reject_software: bool,
+    ) -> Result<Self> {
+        let instance = InstanceOwner::new(needs_wayland)?;
+        Self::open_on(
+            Arc::new(instance),
+            compositor_gpu,
+            wayland_display,
+            reject_software,
+        )
+    }
+
+    fn open_on(
+        owner: Arc<InstanceOwner>,
+        compositor_gpu: Option<&CompositorGpuHint>,
+        wayland_display: Option<NonNull<c_void>>,
+        reject_software: bool,
+    ) -> Result<Self> {
+        let wayland_loader = wayland_display.map(|display| {
+            (
+                ash::khr::wayland_surface::Instance::new(&owner.entry, &owner.instance),
+                display,
+            )
+        });
+        let opened = Self::open_device(
+            &owner.instance,
+            compositor_gpu,
+            owner.supports_wayland,
+            wayland_loader.as_ref(),
+            reject_software,
+        )?;
+        Ok(Self {
+            instance: owner,
+            physical_device: opened.physical_device,
+            device: opened.device,
+            queue_family_index: opened.queue_family_index,
+            queue: opened.queue,
+            allocator: ManuallyDrop::new(Arc::new(Mutex::new(opened.allocator))),
+            dual_source_blending: opened.dual_source_blending,
+            gpu_specs: opened.gpu_specs,
+            device_generation: NEXT_DEVICE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            device_lost: Arc::new(AtomicBool::new(false)),
+            retired: Vec::new(),
+        })
+    }
+}
+
+impl InstanceOwner {
+    /// Loads Vulkan and creates a 1.3 instance, with the Wayland surface extensions when
+    /// `needs_wayland`, and the validation layer when asked for.
+    fn new(needs_wayland: bool) -> Result<Self> {
         // SAFETY: loading the system's Vulkan loader runs its initialisation code, which is
         // trusted as any system library is.
         let entry = unsafe { ash::Entry::load() }.context("loading the Vulkan loader")?;
@@ -198,42 +335,24 @@ impl VulkanContext {
             None
         };
 
-        match Self::open_device(&instance, compositor_gpu, needs_wayland) {
-            Ok(opened) => Ok(Self {
-                entry,
-                instance,
-                debug_messenger,
-                validation_errors,
-                physical_device: opened.physical_device,
-                device: opened.device,
-                queue_family_index: opened.queue_family_index,
-                queue: opened.queue,
-                allocator: ManuallyDrop::new(Arc::new(Mutex::new(opened.allocator))),
-                dual_source_blending: opened.dual_source_blending,
-                gpu_specs: opened.gpu_specs,
-                device_generation: NEXT_DEVICE_GENERATION.fetch_add(1, Ordering::Relaxed),
-            }),
-            Err(error) => {
-                if let Some(debug) = debug_messenger {
-                    // SAFETY: the messenger belongs to `instance` and is destroyed once.
-                    unsafe {
-                        debug
-                            .loader
-                            .destroy_debug_utils_messenger(debug.messenger, None)
-                    };
-                }
-                // SAFETY: every child of the instance has been destroyed.
-                unsafe { instance.destroy_instance(None) };
-                Err(error)
-            }
-        }
+        Ok(Self {
+            entry,
+            instance,
+            debug_messenger,
+            validation_errors,
+            supports_wayland: needs_wayland,
+        })
     }
+}
 
+impl VulkanContext {
     /// Ranks the physical devices and opens the first that works.
     fn open_device(
         instance: &ash::Instance,
         compositor_gpu: Option<&CompositorGpuHint>,
         needs_wayland: bool,
+        wayland: Option<&(ash::khr::wayland_surface::Instance, NonNull<c_void>)>,
+        reject_software: bool,
     ) -> Result<OpenedDevice> {
         // SAFETY: `instance` is a live instance.
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
@@ -250,10 +369,34 @@ impl VulkanContext {
             // SAFETY: as above.
             let families =
                 unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
-            let graphics_family = families
-                .iter()
-                .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            let is_graphics = |index: usize| {
+                families[index]
+                    .queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS)
+            };
+            let graphics_family = (0..families.len())
+                .find(|&index| is_graphics(index))
                 .map(|index| index as u32);
+            // With the display known, the one queue must draw and present: the first
+            // graphics family that can present to it.
+            let presenting_family = match wayland {
+                None => graphics_family,
+                Some((loader, display)) => (0..families.len())
+                    .filter(|&index| is_graphics(index))
+                    .find(|&index| {
+                        // SAFETY: `physical_device` was just listed by `instance`, the
+                        // family index is in range, and `display` is the live
+                        // `wl_display` the window's handle gave.
+                        unsafe {
+                            loader.get_physical_device_wayland_presentation_support(
+                                physical_device,
+                                index as u32,
+                                &mut *display.as_ptr().cast(),
+                            )
+                        }
+                    })
+                    .map(|index| index as u32),
+            };
             log::info!(
                 "  - {} (vendor={:#06x}, device={:#06x}, type={:?}, api={}.{})",
                 device_name(&properties),
@@ -269,15 +412,14 @@ impl VulkanContext {
                 device_type: properties.device_type,
                 api_version: properties.api_version,
                 has_graphics_queue: graphics_family.is_some(),
-                // Wayland presentation support needs the display, which the window
-                // renderer checks (`get_physical_device_wayland_presentation_support`) when
-                // it creates the surface.
-                can_present_wayland: true,
+                // Without the display (`VulkanContext::new`), presentation is taken as
+                // possible, and the window renderer checks its surface's support.
+                can_present_wayland: presenting_family.is_some(),
             });
-            graphics_families.push(graphics_family);
+            graphics_families.push(presenting_family);
         }
 
-        let ranked = rank_devices(&summaries, compositor_gpu);
+        let ranked = rank_devices(&summaries, compositor_gpu, reject_software);
         for index in ranked {
             let physical_device = physical_devices[index];
             let Some(queue_family_index) = graphics_families[index] else {
@@ -406,12 +548,12 @@ impl VulkanContext {
 
     /// The Vulkan loader's entry points.
     pub fn entry(&self) -> &ash::Entry {
-        &self.entry
+        &self.instance.entry
     }
 
     /// The Vulkan 1.3 instance.
     pub fn instance(&self) -> &ash::Instance {
-        &self.instance
+        &self.instance.instance
     }
 
     /// The chosen physical device.
@@ -434,15 +576,55 @@ impl VulkanContext {
         self.queue_family_index
     }
 
-    /// The count of validation errors reported so far, for tests.
+    /// Whether the context was opened for Wayland windows, with the surface and swapchain
+    /// extensions.
+    pub(crate) fn supports_wayland(&self) -> bool {
+        self.instance.supports_wayland
+    }
+
+    /// Whether a renderer met `VK_ERROR_DEVICE_LOST` on this context's device.
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed)
+    }
+
+    /// The flag [`VulkanContext::device_lost`] reads, which renderers set and keep.
+    pub(crate) fn device_lost_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.device_lost)
+    }
+
+    /// Keeps `old`, the context this one replaced after a device loss, until no renderer
+    /// holds its allocator ([`VulkanContext::release_retired`]); then it is destroyed
+    /// properly, rather than leaking its device.
+    pub(crate) fn retire(&mut self, mut old: VulkanContext) {
+        self.retired.append(&mut old.retired);
+        self.retired.push(old);
+    }
+
+    /// Destroys the retired contexts no renderer uses any more.
+    pub(crate) fn release_retired(&mut self) {
+        self.retired
+            .retain(|context| Arc::strong_count(&context.allocator) > 1);
+    }
+
+    /// How many replaced contexts are still kept, for tests.
+    #[cfg(test)]
+    pub(crate) fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// The count of validation errors reported so far on the context's instance, for
+    /// tests.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn validation_errors(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.validation_errors)
+        Arc::clone(&self.instance.validation_errors)
     }
 }
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        // The replaced contexts first: each is destroyed, or leaks its device when a
+        // resource on it is still alive.
+        self.retired.clear();
         // SAFETY: the device is live; waiting lets every submitted command finish before
         // anything is destroyed.
         if let Err(error) = unsafe { self.device.device_wait_idle() } {
@@ -456,26 +638,17 @@ impl Drop for VulkanContext {
                  frees stay valid"
             );
             std::mem::forget(shared);
-            // The messenger stays alive with the instance, so its user data must too.
-            std::mem::forget(Arc::clone(&self.validation_errors));
-            // The last `Entry` clone unloads libvulkan when dropped; the leaked objects, the
-            // outstanding allocator's frees and the messenger's callbacks all call into it.
-            std::mem::forget(self.entry.clone());
+            // The instance, its messenger (and the messenger's user data) and the loader
+            // stay too: the last `Entry` clone unloads libvulkan when dropped, and the leaked
+            // objects, the outstanding allocator's frees and the messenger's callbacks all
+            // call into it.
+            std::mem::forget(Arc::clone(&self.instance));
             return;
         }
         // SAFETY: the device is idle, the allocator (the last user of its memory) has been
-        // dropped, and the renderer's own objects are destroyed before the context.
+        // dropped, and the renderer's own objects are destroyed before the context. The
+        // instance goes with its last context, when the `Arc` drops.
         unsafe { self.device.destroy_device(None) };
-        if let Some(debug) = self.debug_messenger.take() {
-            // SAFETY: the messenger belongs to this instance and is destroyed once.
-            unsafe {
-                debug
-                    .loader
-                    .destroy_debug_utils_messenger(debug.messenger, None)
-            };
-        }
-        // SAFETY: every child of the instance has been destroyed.
-        unsafe { self.instance.destroy_instance(None) };
     }
 }
 
@@ -615,7 +788,7 @@ mod tests {
             vendor_id: 0x8086,
             device_id: 0x3e92,
         };
-        assert_eq!(rank_devices(&devices, Some(&hint))[0], 1);
+        assert_eq!(rank_devices(&devices, Some(&hint), false)[0], 1);
     }
 
     #[test]
@@ -624,7 +797,8 @@ mod tests {
             summary(0x10005, 0, CPU),
             summary(0x10de, 0x1b80, DISCRETE_GPU),
         ];
-        assert_eq!(rank_devices(&devices, None), vec![1, 0]);
+        assert_eq!(rank_devices(&devices, None, false), vec![1, 0]);
+        assert_eq!(rank_devices(&devices, None, true), vec![1]);
     }
 
     #[test]
@@ -640,7 +814,7 @@ mod tests {
             },
             summary(0x10005, 0, CPU),
         ];
-        assert_eq!(rank_devices(&devices, None), vec![2]);
+        assert_eq!(rank_devices(&devices, None, false), vec![2]);
     }
 
     #[test]

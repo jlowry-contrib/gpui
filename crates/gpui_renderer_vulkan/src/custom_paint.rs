@@ -113,7 +113,11 @@ pub struct VulkanCustomPrepare<'a> {
     /// The family of the one queue the renderer submits to.
     pub queue_family: u32,
     /// The frame's command buffer, recording, outside any pass. Commands recorded here,
-    /// such as copies and layout changes, run before the main pass.
+    /// such as copies and layout changes, run before the main pass. Valid only during
+    /// this `prepare` call: it is reset once the frame's slot comes round again.
+    ///
+    /// Changing this field changes nothing: [`Self::write_buffer`] and
+    /// [`Self::write_image`] record into the frame's command buffer, kept privately.
     pub command_buffer: vk::CommandBuffer,
     /// What the painter's pipelines must agree with.
     pub targets: VulkanCustomTargets,
@@ -129,6 +133,9 @@ pub struct VulkanCustomPrepare<'a> {
     /// Changes whenever the renderer recovers from a lost device: objects made under
     /// another generation are dropped without being destroyed or freed.
     pub device_generation: u64,
+    /// The frame's command buffer, which the uploads record into whatever a painter does
+    /// to the public field.
+    recording: vk::CommandBuffer,
     uploads: &'a mut UploadArea,
 }
 
@@ -163,6 +170,7 @@ impl<'a> VulkanCustomPrepare<'a> {
             frame_slot,
             frames_in_flight,
             device_generation,
+            recording: command_buffer,
             uploads,
         }
     }
@@ -174,6 +182,9 @@ impl<'a> VulkanCustomPrepare<'a> {
     /// still in flight reads may be written: that frame sees the old data, this one the
     /// new. Afterwards the buffer is readable by vertex input, index input and every shader
     /// stage. `buffer` needs `TRANSFER_DST` usage.
+    ///
+    /// The caller's contract, which the renderer can't check: `buffer` is a live handle of
+    /// [`Self::device`], and `offset..offset + data.len()` lies inside it.
     pub fn write_buffer(
         &mut self,
         buffer: vk::Buffer,
@@ -181,7 +192,7 @@ impl<'a> VulkanCustomPrepare<'a> {
         data: &[u8],
     ) -> Result<()> {
         self.uploads
-            .write_buffer(self.command_buffer, buffer, offset, data)
+            .write_buffer(self.recording, buffer, offset, data)
     }
 
     /// Copies `data` into `extent` texels at `offset` of `image`'s `subresource`, through
@@ -193,6 +204,10 @@ impl<'a> VulkanCustomPrepare<'a> {
     /// every depth slice and array layer in turn, each row starting `bytes_per_row` after
     /// the last, a multiple of the texel size. Uncompressed formats only; `image` needs
     /// `TRANSFER_DST` usage.
+    ///
+    /// The caller's contract, which the renderer can't check: `image` is a live handle of
+    /// [`Self::device`], the region (`subresource`, `offset`, `extent`) lies inside it, and
+    /// `old_layout` is the layout the subresource is really in.
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature shared with the Direct3D 12 renderer"
@@ -208,7 +223,7 @@ impl<'a> VulkanCustomPrepare<'a> {
         data: &[u8],
     ) -> Result<()> {
         self.uploads.write_image(
-            self.command_buffer,
+            self.recording,
             image,
             old_layout,
             subresource,

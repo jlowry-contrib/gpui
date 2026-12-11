@@ -6,11 +6,6 @@
 //! An image that is removed or cleared away may still be sampled by a frame in flight.
 //! It is destroyed only after the fence of the next frame `before_frame` records, which
 //! (by queue order) comes after every frame that could sample it.
-#![allow(
-    dead_code,
-    reason = "the renderer that draws from the atlas is not written yet; the tests use it"
-)]
-
 use anyhow::{Context as _, Result, bail};
 use ash::vk;
 use etagere::{AtlasAllocator, size2};
@@ -81,7 +76,10 @@ struct PendingUpload {
 
 struct VulkanAtlasTextures {
     device: ash::Device,
-    allocator: Arc<std::sync::Mutex<Allocator>>,
+    /// `None` once the renderer has released the atlas (`release_textures`): the atlas then
+    /// holds nothing of the device, so the context can be destroyed while a window still
+    /// keeps the atlas. `handle_device_lost` attaches it to a device again.
+    allocator: Option<Arc<std::sync::Mutex<Allocator>>>,
     max_texture_size: u32,
     color_texture_format: vk::Format,
     storage: VulkanAtlasStorage,
@@ -97,6 +95,14 @@ struct VulkanAtlasTextures {
 pub(crate) struct VulkanTextureInfo {
     pub(crate) view: vk::ImageView,
     /// Distinguishes new textures that reuse an [`AtlasTextureId`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wgpu caches texture bind groups by generation; this renderer writes its \
+                  texture sets afresh each frame"
+        )
+    )]
     pub(crate) generation: u64,
 }
 
@@ -106,7 +112,7 @@ impl VulkanAtlas {
     pub(crate) fn new(context: &VulkanContext) -> Result<Self> {
         let state = AtlasState::new(VulkanAtlasTextures {
             device: context.device().clone(),
-            allocator: context.allocator(),
+            allocator: Some(context.allocator()),
             max_texture_size: max_texture_size(context),
             color_texture_format: select_color_texture_format(context)?,
             storage: VulkanAtlasStorage::default(),
@@ -137,6 +143,14 @@ impl VulkanAtlas {
 
     /// Whether a texture was dropped since the last call, so views of it cached by the
     /// renderer must go.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wgpu polls to reclaim dropped textures; this atlas hands them to a frame's \
+                      fence instead"
+        )
+    )]
     pub(crate) fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
     }
@@ -170,13 +184,23 @@ impl VulkanAtlas {
         });
     }
 
-    /// Clears the atlas, as [`VulkanAtlas::clear`] does, and destroys its images at once
-    /// rather than after a later frame's fence. Call it only once no frame that may sample
-    /// them is still running: a renderer calls it after waiting for its frames, before it
-    /// goes, as windows can keep the atlas longer than the device.
+    /// Clears the atlas, as [`VulkanAtlas::clear`] does, destroys its images at once
+    /// rather than after a later frame's fence, and lets go of the device's allocator.
+    /// Call it only once no frame that may sample them is still running: a renderer calls
+    /// it after waiting for its frames, before it goes, as windows can keep the atlas
+    /// longer than the device. Until [`VulkanAtlas::handle_device_lost`] attaches it to a
+    /// device again, the atlas makes no textures: an insert fails.
     pub(crate) fn release_textures(&self) {
         self.clear();
-        self.state.lock().backend.retired.clear();
+        let mut lock = self.state.lock();
+        lock.backend.retired.clear();
+        lock.backend.allocator = None;
+    }
+
+    /// Whether the atlas holds an allocator handle, for tests.
+    #[cfg(test)]
+    pub(crate) fn is_attached(&self) -> bool {
+        self.state.lock().backend.allocator.is_some()
     }
 
     /// Handles device loss: waits for the old device, destroys every texture on it, and
@@ -189,18 +213,24 @@ impl VulkanAtlas {
             vk::Format::B8G8R8A8_UNORM
         });
         self.state.lock().clear(|textures| {
-            // SAFETY: the device is live (the atlas's allocator handle keeps it so), and
-            // its queue is used only from this thread. A lost device returns an error,
-            // after which its objects may be destroyed.
-            if let Err(error) = unsafe { textures.device.device_wait_idle() } {
-                log::debug!("waiting for the lost device's work before the atlas goes: {error}");
+            // A released atlas has no images, and its device may be gone: nothing to wait
+            // for.
+            if textures.allocator.is_some() {
+                // SAFETY: the device is live (the atlas's allocator handle keeps it so),
+                // and its queue is used only from this thread. A lost device returns an
+                // error, after which its objects may be destroyed.
+                if let Err(error) = unsafe { textures.device.device_wait_idle() } {
+                    log::debug!(
+                        "waiting for the lost device's work before the atlas goes: {error}"
+                    );
+                }
             }
             textures.storage = VulkanAtlasStorage::default();
             textures.retired.clear();
             textures.pending_uploads.clear();
             textures.dropped_textures = false;
             textures.device = context.device().clone();
-            textures.allocator = context.allocator();
+            textures.allocator = Some(context.allocator());
             textures.max_texture_size = max_texture_size(context);
             textures.color_texture_format = color_texture_format;
         });
@@ -339,7 +369,11 @@ impl VulkanAtlasTextures {
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel(format) as usize);
 
-        let image = AtlasImage::new(&self.device, &self.allocator, format, size)?;
+        let allocator = self
+            .allocator
+            .as_ref()
+            .context("the atlas was released with its renderer")?;
+        let image = AtlasImage::new(&self.device, allocator, format, size)?;
 
         let texture_list = &mut self.storage[kind];
         let index = texture_list.free_list.pop();
@@ -616,6 +650,13 @@ struct VulkanAtlasTexture {
     allocator: AtlasAllocator,
     image: AtlasImage,
     format: vk::Format,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept as wgpu's texture keeps it; only tests read it"
+        )
+    )]
     size: Size<DevicePixels>,
     /// Whether `before_frame` has cleared the new image yet.
     cleared: bool,

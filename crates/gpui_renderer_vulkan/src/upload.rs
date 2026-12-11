@@ -5,12 +5,6 @@
 //! The area is sub-allocated linearly through a frame and reset once the slot's fence has
 //! signalled. A frame that needs more than it holds moves it to a larger buffer; the old
 //! one is kept until the slot's fence (`FrameSlots`).
-#![allow(
-    dead_code,
-    reason = "the atlas and the renderer that upload through this are not written yet; the \
-              tests use it"
-)]
-
 use anyhow::{Context as _, Result, ensure};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -74,7 +68,8 @@ impl UploadArea {
         self.retired.clear();
     }
 
-    /// The size of the buffer the area copies from now.
+    /// The size of the buffer the area copies from now, for tests.
+    #[cfg(test)]
     pub(crate) fn capacity(&self) -> vk::DeviceSize {
         self.current.size
     }

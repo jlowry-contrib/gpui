@@ -731,9 +731,10 @@ pub(crate) mod tests {
             0,
             "the atlas's images outlive the renderer"
         );
-        drop(atlas);
+        // The window's atlas outlives the context too: it holds nothing of the device.
         let context = gpu_context.borrow_mut().take().expect("the context");
         assert_no_validation_errors(context);
+        drop(atlas);
         Ok(())
     }
 

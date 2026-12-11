@@ -8,10 +8,12 @@ mod headless;
 mod layout;
 mod pipelines;
 pub mod shaders;
+mod swapchain;
 mod upload;
 mod vulkan_atlas;
 mod vulkan_context;
 mod vulkan_renderer;
+mod windowed;
 
 pub use custom_paint::{
     VulkanCustomPaint, VulkanCustomPaintInfo, VulkanCustomPainter, VulkanCustomPrepare,
@@ -20,3 +22,4 @@ pub use custom_paint::{
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use headless::VulkanHeadlessRenderer;
 pub use vulkan_context::{CompositorGpuHint, GpuContext, VulkanContext};
+pub use windowed::{VulkanRenderer, VulkanSurfaceConfig};

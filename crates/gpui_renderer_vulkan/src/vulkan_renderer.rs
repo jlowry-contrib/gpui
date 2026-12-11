@@ -17,11 +17,6 @@
 //!    quads first, then the batches in the scene's order, each at its depth.
 //! 7. `FrameSlots::submit`. A frame once begun is always submitted, even when a step
 //!    before the pass fails.
-#![allow(
-    dead_code,
-    reason = "outside tests only the windowed renderer, not written yet, draws through the core"
-)]
-
 use anyhow::{Context as _, Result, ensure};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -90,6 +85,19 @@ struct FrameState {
     is_bgr: bool,
     dual_source_blending: bool,
     clear_color: [f32; 4],
+    /// A simulated failure for the next frame, for tests.
+    #[cfg(test)]
+    fail_next: Option<FailPoint>,
+}
+
+/// Where a test makes a frame fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailPoint {
+    /// Before the frame slot is begun: nothing is submitted.
+    BeforeBegin,
+    /// Before the pass: the frame is submitted without it.
+    BeforePass,
 }
 
 /// What a frame slot owns of the core: reset or reused only once the slot's fence has
@@ -262,27 +270,33 @@ impl DrawCore {
                 is_bgr: false,
                 dual_source_blending,
                 clear_color,
+                #[cfg(test)]
+                fail_next: None,
             },
             frame_slots,
         })
     }
 
     /// The device the core draws with.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn device(&self) -> &ash::Device {
         &self.state.device
     }
 
     /// The allocator the core allocates from.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn allocator(&self) -> &Arc<Mutex<Allocator>> {
         &self.state.allocator
     }
 
     /// The core's sprite atlas.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn atlas(&self) -> &Arc<VulkanAtlas> {
         &self.state.atlas
     }
 
     /// The colour format the pipelines draw onto now.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn color_format(&self) -> vk::Format {
         self.state.pipelines.color_format
     }
@@ -309,7 +323,50 @@ impl DrawCore {
         self.frame_slots.last_submitted_fence()
     }
 
+    /// Makes the pipelines draw onto `color_format` with premultiplied or straight alpha,
+    /// rebuilding them (after waiting for the frames, which may still bind the old ones)
+    /// when either changed. A window calls it before acquiring an image, so a frame can't
+    /// fail here with an image acquired.
+    pub(crate) fn set_target(
+        &mut self,
+        color_format: vk::Format,
+        premultiplied_alpha: bool,
+    ) -> Result<()> {
+        let pipelines = &self.state.pipelines;
+        if pipelines.color_format == color_format
+            && pipelines.premultiplied_alpha == premultiplied_alpha
+        {
+            return Ok(());
+        }
+        self.frame_slots.wait_idle()?;
+        self.state.pipelines = Pipelines::new(
+            &self.state.device,
+            &self.state.layouts,
+            color_format,
+            premultiplied_alpha,
+            self.state.dual_source_blending,
+        )?;
+        Ok(())
+    }
+
+    /// Waits for the last frame of the slot the next frame uses, and returns its index.
+    pub(crate) fn wait_for_next_slot(&mut self) -> Result<usize> {
+        self.frame_slots.wait_for_next()
+    }
+
+    /// How many frames have reached the queue.
+    pub(crate) fn submitted_frames(&self) -> u64 {
+        self.frame_slots.submitted()
+    }
+
+    /// Makes the next frame fail at `point`, for tests.
+    #[cfg(test)]
+    pub(crate) fn fail_next_frame(&mut self, point: FailPoint) {
+        self.state.fail_next = Some(point);
+    }
+
     /// Draws `scene` into `target` in one frame, and submits it without waiting for it.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn draw(&mut self, scene: &Scene, target: RenderTarget) -> Result<()> {
         self.draw_and_submit(scene, target, &[], &[])
     }
@@ -348,17 +405,12 @@ impl DrawCore {
             "render target size {:?} exceeds maximum texture dimension {max}",
             target.extent
         );
-        if self.state.pipelines.color_format != target.format {
-            // A new target format; frames in flight may still bind the old pipelines.
-            self.frame_slots.wait_idle()?;
-            let premultiplied_alpha = self.state.pipelines.premultiplied_alpha;
-            self.state.pipelines = Pipelines::new(
-                &self.state.device,
-                &self.state.layouts,
-                target.format,
-                premultiplied_alpha,
-                self.state.dual_source_blending,
-            )?;
+        let premultiplied_alpha = self.state.pipelines.premultiplied_alpha;
+        self.set_target(target.format, premultiplied_alpha)?;
+        #[cfg(test)]
+        if self.state.fail_next == Some(FailPoint::BeforeBegin) {
+            self.state.fail_next = None;
+            anyhow::bail!("a simulated failure before the frame began");
         }
 
         let mut frame = self.frame_slots.begin()?;
@@ -374,7 +426,8 @@ impl DrawCore {
     }
 
     /// Records commands into a frame of their own, submits it, and waits for every frame
-    /// to finish. For the headless renderer's readback.
+    /// to finish. For the headless renderer's readback, in tests.
+    #[cfg(test)]
     pub(crate) fn submit_and_wait(
         &mut self,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
@@ -389,6 +442,7 @@ impl DrawCore {
     }
 
     /// Waits for every submitted frame to finish.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn wait_idle(&mut self) -> Result<()> {
         self.frame_slots.wait_idle()
     }
@@ -420,6 +474,11 @@ impl FrameState {
         let slot = frame.index;
         self.slots[slot].pools.reset();
         self.atlas.before_frame(cmd, frame.uploads);
+        #[cfg(test)]
+        if self.fail_next == Some(FailPoint::BeforePass) {
+            self.fail_next = None;
+            anyhow::bail!("a simulated failure before the pass");
+        }
         self.ensure_depth_image(frame, extent)?;
 
         // From gpui_renderer_wgpu::wgpu_renderer::WgpuRendererCore::render_frame and
@@ -1489,11 +1548,13 @@ impl GpuBuffer {
     }
 
     /// The buffer's memory, when it is mapped.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn mapped(&self) -> Option<&[u8]> {
         self.allocation.as_ref().and_then(Allocation::mapped_slice)
     }
 
-    /// The buffer's memory, writable, when it is mapped.
+    /// The buffer's memory, writable, when it is mapped, for tests.
+    #[cfg(test)]
     pub(crate) fn mapped_mut(&mut self) -> Option<&mut [u8]> {
         self.allocation
             .as_mut()
@@ -1524,6 +1585,10 @@ pub(crate) struct GpuImage {
     pub(crate) image: vk::Image,
     pub(crate) view: vk::ImageView,
     allocation: Option<Allocation>,
+    #[cfg_attr(
+        not(any(test, feature = "test-support", feature = "bench-support")),
+        expect(dead_code, reason = "read by the headless renderer")
+    )]
     pub(crate) format: vk::Format,
     pub(crate) extent: vk::Extent2D,
 }
