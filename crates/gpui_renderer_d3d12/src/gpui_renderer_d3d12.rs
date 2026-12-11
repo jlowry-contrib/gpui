@@ -194,7 +194,7 @@ impl D3D12Session {
 pub(crate) struct Shared {
     /// Set when a renderer's resize fails, for the device monitor to replace the devices.
     invalidate_devices: AtomicBool,
-    /// How many renderers are paused after a device loss, waiting to rebuild.
+    /// How many renderers are paused after a device loss, waiting for a forced render.
     paused_renderers: AtomicUsize,
     slot: Mutex<DeviceSlot>,
     /// Makes the devices of the given generation: the first, and each after device loss.

@@ -369,9 +369,9 @@ fn platform_recovers(snapshot: &D3D12Session, renderers: &mut [&mut crate::D3D12
 }
 
 /// Something (here a fence) holds the lost device through the first rebuild, so the one
-/// forced render after the loss can't resume drawing. Once it lets go, a window drawing
-/// rebuilds and draws, and the monitor signals recovery again for a window that doesn't,
-/// with no second device loss.
+/// forced render after the loss can't resume drawing. Once it lets go, an ordinary draw
+/// rebuilds the device objects but stays paused; the monitor's next signal and the forced
+/// render it brings resume every window, with no second device loss.
 #[test]
 fn a_late_release_of_the_lost_device_still_resumes_drawing() {
     let _one = one_renderer_at_a_time();
@@ -430,29 +430,46 @@ fn a_late_release_of_the_lost_device_still_resumes_drawing() {
     assert!(take_signals().is_empty(), "signalled again within a second");
 
     drop(late_holder);
-    // A window that draws rebuilds and draws at once.
+    // An ordinary (view-cached) draw may rebuild the device objects, but must not resume
+    // drawing: its scene may name tiles of the emptied atlas.
     first
         .draw(&red_square(), WindowBackgroundAppearance::Opaque)
         .unwrap();
     assert_eq!(first.device_generation(), Some(generation + 1));
     assert_eq!(
         first.present_count().unwrap(),
-        1,
-        "the rebuilt window did not present"
+        0,
+        "an ordinary draw resumed a paused renderer"
+    );
+    assert!(
+        first
+            .render_to_image(&red_square(), WindowBackgroundAppearance::Opaque)
+            .is_err(),
+        "an ordinary draw resumed a paused renderer"
     );
 
-    // The other window waits for no draw: the monitor signals again, and the platform's
-    // forced render resumes it. The first renderer, already on the new device, is kept.
+    // The monitor signals again, and the platform's forced render (`mark_drawable`)
+    // resumes both. The first renderer, already on the new device, is kept.
     std::thread::sleep(Duration::from_millis(1100));
     monitor().unwrap();
     let signalled = take_signals();
-    assert_eq!(signalled.len(), 1, "no second signal for the paused window");
+    assert_eq!(
+        signalled.len(),
+        1,
+        "no second signal for the paused windows"
+    );
     assert!(signalled[0].same_session(&session));
+    let first_device = first.device().unwrap().as_raw();
     platform_recovers(&signalled[0], &mut [&mut first, &mut second]);
     assert_eq!(
-        first.present_count().unwrap(),
-        1,
+        first.device().unwrap().as_raw(),
+        first_device,
         "the first renderer was rebuilt again"
+    );
+    assert_eq!(
+        first.present_count().unwrap(),
+        0,
+        "the first renderer's swap chain was recreated"
     );
     assert_eq!(second.device_generation(), Some(generation + 1));
 

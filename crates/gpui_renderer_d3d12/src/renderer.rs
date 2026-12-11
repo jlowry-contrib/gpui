@@ -215,17 +215,14 @@ impl D3D12Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         if self.skip_draws {
-            // The new device's objects are made as soon as nothing holds the lost one;
-            // then drawing resumes, as `mark_drawable` would. The scene may still name
-            // tiles of the emptied atlas: those sprites are skipped, and the atlas has
-            // invalidated the glyphs, so the next frame paints them again.
-            match self.ensure_gpu() {
-                Ok(_) => self.set_skip_draws(false),
-                Err(error) => {
-                    log::debug!("Direct3D 12 renderer not yet rebuilt: {error:#}");
-                    return Ok(());
-                }
+            // The new device's objects are made as soon as nothing holds the lost one, but
+            // drawing stays paused: this scene may be a cached one naming tiles of the
+            // emptied atlas. Only the forced render after a recovery signal resumes it
+            // (`mark_drawable`); the monitor signals again while this renderer is paused.
+            if let Err(error) = self.ensure_gpu() {
+                log::debug!("Direct3D 12 renderer not yet rebuilt: {error:#}");
             }
+            return Ok(());
         }
         if self.width == 0 || self.height == 0 {
             return Ok(());
