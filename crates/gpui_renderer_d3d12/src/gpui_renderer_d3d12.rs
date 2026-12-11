@@ -29,3 +29,21 @@ mod frames;
     expect(dead_code, reason = "the renderer that uploads comes later")
 )]
 mod upload;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the renderer that draws from the atlas comes later"
+    )
+)]
+mod atlas;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the renderer that allocates resources comes later"
+    )
+)]
+mod resource;

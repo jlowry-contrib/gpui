@@ -117,6 +117,11 @@ impl Frames {
         Ok(FrameSlot(index))
     }
 
+    /// Whether a frame is begun and not yet submitted.
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording
+    }
+
     /// The command list of the frame being recorded (closed between frames).
     pub(crate) fn command_list(&self) -> &ID3D12GraphicsCommandList {
         &self.list
