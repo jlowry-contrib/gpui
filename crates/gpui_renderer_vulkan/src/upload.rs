@@ -18,6 +18,7 @@ use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::VulkanContext;
+use crate::frame::Kept;
 
 /// The size of a new upload area.
 pub(crate) const INITIAL_UPLOAD_CAPACITY: vk::DeviceSize = 1 << 20;
@@ -38,6 +39,8 @@ pub(crate) struct UploadArea {
     used: vk::DeviceSize,
     /// Buffers this frame grew away from, which earlier copies of the frame still read.
     retired: Vec<UploadBuffer>,
+    /// Values handed in to keep until the fence of the next frame submitted from this slot.
+    kept: Vec<Kept>,
 }
 
 impl UploadArea {
@@ -59,11 +62,13 @@ impl UploadArea {
             current,
             used: 0,
             retired: Vec::new(),
+            kept: Vec::new(),
         })
     }
 
     /// Starts the area again from offset 0. Call it only once the slot's fence has
-    /// signalled: the GPU has then finished every copy out of it.
+    /// signalled: the GPU has then finished every copy out of it. Values handed to
+    /// `keep_until_fence` stay: a frame that was never submitted carries them to the next.
     pub(crate) fn reset(&mut self) {
         self.used = 0;
         self.retired.clear();
@@ -83,6 +88,17 @@ impl UploadArea {
     /// Takes the buffers this frame grew away from, to keep until the slot's fence.
     pub(crate) fn take_retired(&mut self) -> Vec<UploadBuffer> {
         std::mem::take(&mut self.retired)
+    }
+
+    /// Keeps `value` alive until the fence of the frame this area's slot submits next, and
+    /// so (by queue order) until every frame submitted before it has finished too.
+    pub(crate) fn keep_until_fence(&mut self, value: Kept) {
+        self.kept.push(value);
+    }
+
+    /// Takes the values handed to `keep_until_fence`, to keep until the slot's fence.
+    pub(crate) fn take_kept(&mut self) -> Vec<Kept> {
+        std::mem::take(&mut self.kept)
     }
 
     /// Copies `data` to `offset` in `buffer`, recording the copy into `cmd`. The copy is

@@ -2524,10 +2524,13 @@ dependencies = [
  "anyhow",
  "ash",
  "bytemuck",
+ "etagere",
  "gpu-allocator",
  "gpui",
+ "gpui_util",
  "log",
  "naga",
+ "parking_lot",
 ]
 
 [[package]]

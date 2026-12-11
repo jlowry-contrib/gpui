@@ -18,9 +18,12 @@ doctest = false
 anyhow.workspace = true
 ash.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
+etagere.workspace = true
 gpu-allocator.workspace = true
 gpui.workspace = true
+gpui_util.workspace = true
 log.workspace = true
+parking_lot.workspace = true
 
 [build-dependencies]
 # Translates upstream's WGSL into SPIR-V at build time; never a runtime dependency.

@@ -19,7 +19,7 @@ use crate::upload::UploadArea;
 pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 
 /// A value kept alive until a slot's fence has signalled.
-type Kept = Box<dyn Any + Send + Sync>;
+pub(crate) type Kept = Box<dyn Any + Send + Sync>;
 
 /// The frame slots of one renderer, used in turn. Drop them before the context: dropping
 /// waits for their frames, then destroys their objects and frees their memory.
@@ -134,6 +134,9 @@ impl FrameSlots {
                 .into_iter()
                 .map(|buffer| Box::new(buffer) as Kept),
         );
+        // A fence signals only once every earlier submission on the queue has finished, so
+        // what this frame keeps outlives every frame before it as well.
+        slot.kept.extend(slot.uploads.take_kept());
         // SAFETY: the command buffer is recording, begun by `begin`.
         unsafe { device.end_command_buffer(slot.command_buffer) }
             .context("ending a frame slot's command buffer")?;

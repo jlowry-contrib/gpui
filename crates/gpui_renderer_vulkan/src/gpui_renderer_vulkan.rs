@@ -5,6 +5,7 @@ mod frame;
 mod layout;
 pub mod shaders;
 mod upload;
+mod vulkan_atlas;
 mod vulkan_context;
 
 pub use vulkan_context::{CompositorGpuHint, GpuContext, VulkanContext};
