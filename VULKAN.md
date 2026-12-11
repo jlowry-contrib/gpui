@@ -188,9 +188,12 @@ that frame sees the old data, the next the new.
   usage (and, for an image, an uncompressed format); the range or region lies
   inside it; `old_layout` is the layout the subresource is really in; and
   `bytes_per_row` holds whole texels covering the row. They can only be called
-  during `prepare`, which lends the `VulkanCustomPrepare`. The Direct3D 12
-  renderer's calls are to be `unsafe` too: an offset out of range is the same
-  hazard there.
+  during `prepare`, which lends the `VulkanCustomPrepare`. This is the one
+  deliberate signature difference from the Direct3D 12 renderer, whose
+  `write_buffer` and `write_image` stay safe: a COM resource reference is live
+  by its type, the calls check the device, the range, whole rows and the
+  format, and a wrong `state_before` is a GPU-side error, not undefined
+  behaviour in Rust. A raw `vk::Buffer` or `vk::Image` carries none of that.
 - They return `anyhow::Result<()>`: an upload can fail, for example when
   growing the area runs out of memory. The Direct3D 12 renderer's calls are
   to return the same.
