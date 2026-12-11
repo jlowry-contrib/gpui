@@ -183,6 +183,9 @@ impl VulkanContext {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
             // SAFETY: the instance was created with VK_EXT_debug_utils, and the user data
             // outlives the messenger, which `Drop` destroys first.
+            // Chaining it into `instance_info` pointed its `pNext` at the validation
+            // features; here it must be null (VUID-VkDebugUtilsMessengerCreateInfoEXT-pNext-pNext).
+            messenger_info.p_next = std::ptr::null();
             match unsafe { loader.create_debug_utils_messenger(&messenger_info, None) } {
                 Ok(messenger) => Some(DebugMessenger { loader, messenger }),
                 Err(error) => {
@@ -455,6 +458,9 @@ impl Drop for VulkanContext {
             std::mem::forget(shared);
             // The messenger stays alive with the instance, so its user data must too.
             std::mem::forget(Arc::clone(&self.validation_errors));
+            // The last `Entry` clone unloads libvulkan when dropped; the leaked objects, the
+            // outstanding allocator's frees and the messenger's callbacks all call into it.
+            std::mem::forget(self.entry.clone());
             return;
         }
         // SAFETY: the device is idle, the allocator (the last user of its memory) has been
