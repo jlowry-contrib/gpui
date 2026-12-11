@@ -46,3 +46,11 @@ cargo test -p gpui_platform_apple custom_painters      # macOS
 
 Rebase this branch onto the new release tag. Conflicts land in `scene.rs`,
 `window.rs` and the three renderers' main render pass.
+
+## On Vulkan
+
+The `vulkan` branch, on this one, adds a Vulkan renderer for Linux on Wayland
+and its custom paint, `VulkanCustomPaint`, with the rules a painter follows
+for frames in flight, lifetime, memory and device loss. See
+[VULKAN.md](VULKAN.md). Applications take both from the integration branch
+`renderers`.

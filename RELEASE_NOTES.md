@@ -44,6 +44,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui_renderer_wgpu: `WgpuHeadlessRenderer::new_premultiplied_alpha`, behind `test-support`, renders headless with premultiplied alpha, as a transparent window does.
+- gpui_renderer_vulkan: A new crate, a Vulkan 1.3 renderer for Linux and FreeBSD on Wayland (`VulkanRenderer`, `GpuContext`, and `VulkanHeadlessRenderer` behind `test-support`), with its shaders translated from the wgpu renderer's WGSL at build time. `VulkanCustomPaint` draws `Window::paint_custom` primitives with the application's own Vulkan pipelines, and the crate re-exports `ash` for the `vk` types in its API. Debug builds turn on the validation layer with `GPUI_VULKAN_VALIDATION=1`.
+- gpui_cosmic_text: A new crate holding `CosmicTextSystem`, the Linux and web text system, moved out of `gpui_renderer_wgpu`, which still re-exports it under its old path.
 - gpui_platform: A `vulkan` feature draws Linux windows with `gpui_renderer_vulkan` instead of wgpu, with no wgpu crate in the build. It supports Wayland only (`vulkan` with `x11` is a compile error), and `current_headless_renderer` returns the Vulkan headless renderer when it is on.
 
 ### Changed
