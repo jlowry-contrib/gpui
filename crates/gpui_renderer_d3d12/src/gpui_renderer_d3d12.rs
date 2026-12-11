@@ -11,3 +11,9 @@
     )
 )]
 mod shaders;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the renderer that uses the device comes later")
+)]
+mod devices;
