@@ -73,10 +73,15 @@ pub(crate) const INITIAL_SPRITE_DESCRIPTORS: u32 = 64;
 /// has already marked that frame's tiles uploaded, so the device's resources, the
 /// atlas's included, must be rebuilt before drawing again.
 ///
-/// `Send`: it may be moved to, and draw from, another thread. On WARP, though, several
-/// renderers created, drawing and dropped on different threads at once crashed WARP
-/// (an access violation in `d3d10warp.dll`) in about half the test runs; one at a time
-/// they did not.
+/// `Send`: it may be moved to, and draw from, another thread.
+///
+/// WARP has a bug here, not this crate: several threads each creating a device's objects,
+/// drawing with pipeline states whose shaders differ, and dropping them, crash WARP with
+/// an access violation inside `d3d10warp.dll`. Raw Direct3D 12 with none of this crate's
+/// code does it (`tests/warp_threads.rs`, `short_rounds_with_eight_different_shaders`,
+/// 5 crashes in 6 runs in the Windows 11 VM); with one shader for every thread it never
+/// did. So renderers drawing different scenes on several threads at once may crash on
+/// WARP; one at a time, or on one thread, they don't.
 pub struct D3D12Renderer {
     // Dropped first: `Frames`' `Drop` waits for the GPU, so everything below, which a
     // frame may still use, outlives the frames that use it.
@@ -167,6 +172,12 @@ impl D3D12Renderer {
         }
         image::RgbaImage::from_raw(self.width, self.height, pixels)
             .context("Building an image of the target")
+    }
+
+    /// The name of the adapter the renderer draws on, as DXGI gives it.
+    #[cfg(feature = "test-support")]
+    pub fn adapter_name(&self) -> String {
+        self.devices.info.name.clone()
     }
 
     /// The errors the Direct3D 12 debug layer has recorded on the device. Empty when the
@@ -934,6 +945,106 @@ impl Readback {
 mod tests {
     use super::*;
 
+    /// Each instance buffer's element in the shaders, as reflection gives it, is the size
+    /// of the Rust type uploaded into it. Root SRVs aren't bounds-checked: a larger HLSL
+    /// element would read past the end of the uploaded data.
+    #[test]
+    fn instance_strides_match_the_shaders() {
+        use crate::shaders::{ShaderModule, ShaderStage, shader_bytes};
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_BUFFER_DESC, ID3D12ShaderReflection,
+        };
+        use windows::core::Interface as _;
+
+        fn element_size(module: ShaderModule, buffer: &str) -> Option<u32> {
+            let name = std::ffi::CString::new(buffer).unwrap();
+            [ShaderStage::Vertex, ShaderStage::Pixel]
+                .into_iter()
+                .find_map(|stage| {
+                    let bytes = shader_bytes(module, stage);
+                    let mut reflection: Option<ID3D12ShaderReflection> = None;
+                    let mut desc = D3D12_SHADER_BUFFER_DESC::default();
+                    // SAFETY: `bytes` is compiled shader code; the reflection object
+                    // receives the result and lives across the calls on it.
+                    unsafe {
+                        D3DReflect(
+                            bytes.as_ptr().cast(),
+                            bytes.len(),
+                            &ID3D12ShaderReflection::IID,
+                            (&raw mut reflection).cast(),
+                        )
+                        .unwrap();
+                        let buffer = reflection
+                            .unwrap()
+                            .GetConstantBufferByName(windows::core::PCSTR(name.as_ptr().cast()))?;
+                        buffer.GetDesc(&mut desc).ok()?;
+                    }
+                    Some(desc.Size)
+                })
+        }
+
+        let size = |bytes: usize| Some(u32::try_from(bytes).unwrap());
+        let cases = [
+            (ShaderModule::Quad, "quads", size(size_of::<gpui::Quad>())),
+            (
+                ShaderModule::OpaqueQuad,
+                "quads",
+                size(size_of::<gpui::Quad>()),
+            ),
+            (
+                ShaderModule::Shadow,
+                "shadows",
+                size(size_of::<gpui::Shadow>()),
+            ),
+            (
+                ShaderModule::PathTile,
+                "path_tiles",
+                size(size_of::<gpui::PathTile>()),
+            ),
+            (
+                ShaderModule::PathTile,
+                "path_curves",
+                size(size_of::<gpui::PathCurve>()),
+            ),
+            (
+                ShaderModule::PathTile,
+                "path_paints",
+                size(size_of::<gpui::PathPaint>()),
+            ),
+            (
+                ShaderModule::Underline,
+                "underlines",
+                size(size_of::<gpui::Underline>()),
+            ),
+            (
+                ShaderModule::MonochromeSprite,
+                "mono_sprites",
+                size(size_of::<gpui::MonochromeSprite>()),
+            ),
+            (
+                ShaderModule::SubpixelSprite,
+                "mono_sprites",
+                size(size_of::<gpui::SubpixelSprite>()),
+            ),
+            (
+                ShaderModule::PolychromeSprite,
+                "poly_sprites",
+                size(size_of::<gpui::PolychromeSprite>()),
+            ),
+        ];
+        let mismatches: Vec<String> = cases
+            .iter()
+            .filter_map(|&(module, buffer, rust)| {
+                let hlsl = element_size(module, buffer);
+                (hlsl != rust).then(|| {
+                    format!("{module:?} {buffer}: HLSL {hlsl:?} bytes, Rust {rust:?} bytes")
+                })
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
     #[test]
     fn sprite_heap_grows_to_fit_and_returns_to_its_first_size() {
         let initial = INITIAL_SPRITE_DESCRIPTORS;
@@ -979,9 +1090,9 @@ mod tests {
             }
         }
 
-        /// Keeps these tests' renderers to one at a time, from creation to drop: on WARP,
-        /// renderers created, drawing and dropped on several threads at once crashed
-        /// WARP's worker threads (an access violation in `d3d10warp.dll`).
+        /// Keeps these tests' renderers to one at a time, from creation to drop: WARP
+        /// crashes when threads draw with different shaders at once (see
+        /// `D3D12Renderer` and `tests/warp_threads.rs`).
         static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
         fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {

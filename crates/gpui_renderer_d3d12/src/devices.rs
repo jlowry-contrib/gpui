@@ -104,7 +104,7 @@ pub(crate) struct Devices {
     pub queue: ID3D12CommandQueue,
     /// The adapter's description.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-support")),
         expect(dead_code, reason = "GPU specs come with the window renderer")
     )]
     pub info: AdapterInfo,

@@ -46,9 +46,10 @@ const MAX_DIFFERENCE: u8 = 8;
 
 /// Keeps the tests' Direct3D 12 renderers to one at a time: from creation to drop.
 ///
-/// On WARP (the Fusion VM's only Direct3D 12 device), renderers created, drawing and
-/// dropped on several threads at once crashed WARP's worker threads with an access
-/// violation inside `d3d10warp.dll` in about half the runs; one at a time they never did.
+/// WARP (the Fusion VM's only Direct3D 12 device) crashes, with an access violation inside
+/// `d3d10warp.dll`, when several threads create devices' objects, draw with different
+/// shaders and drop them at once; `tests/warp_threads.rs` shows it with raw Direct3D 12
+/// (`short_rounds_with_eight_different_shaders`). One at a time they never crashed.
 static ONE_D3D12_RENDERER: Mutex<()> = Mutex::new(());
 
 fn one_d3d12_renderer() -> MutexGuard<'static, ()> {
@@ -117,7 +118,10 @@ impl D3D11Target {
             renderer: None,
             hwnd,
         };
-        let session = D3D11Session::new(true)?;
+        let session = {
+            let _capture = D3D11Log::capture();
+            D3D11Session::new(true)?
+        };
         let mut renderer = session.create_renderer(hwnd, d3d11_font_params())?;
         renderer.resize(size());
         target.renderer = Some(renderer);
@@ -140,6 +144,74 @@ impl Drop for D3D11Target {
     }
 }
 
+/// Captures `gpui_renderer_d3d11`'s log on this thread while alive: it logs
+/// `Using GPU: <name>` for each adapter it tries, the last one being its choice.
+struct D3D11Log;
+
+thread_local! {
+    static D3D11_LOG: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ThreadLogger;
+
+impl log::Log for ThreadLogger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        D3D11_LOG.with(|lines| {
+            if let Some(lines) = lines.borrow_mut().as_mut() {
+                lines.push(format!("{} {}", record.level(), record.args()));
+            }
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+impl D3D11Log {
+    fn capture() -> Self {
+        static LOGGER: ThreadLogger = ThreadLogger;
+        // Another test may have installed it already.
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+        D3D11_LOG.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    /// The adapter names the last capture on this thread logged.
+    fn adapters() -> Vec<String> {
+        D3D11_LOG.with(|lines| {
+            lines
+                .borrow()
+                .iter()
+                .flatten()
+                .filter(|line| line.contains("Using GPU") || line.starts_with("ERROR"))
+                .cloned()
+                .collect()
+        })
+    }
+}
+
+impl Drop for D3D11Log {
+    fn drop(&mut self) {
+        D3D11_LOG.with(|lines| {
+            if let Some(lines) = lines.borrow_mut().as_mut() {
+                lines.push("(capture ended)".into());
+            }
+        });
+    }
+}
+
+/// A hash of an image's pixels, to tell runs apart.
+fn image_hash(image: &RgbaImage) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    image.as_raw().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Renders the scene `build` makes through both renderers and asserts that they agree.
 fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result<Scene>) {
     let mut d3d11 = D3D11Target::new().expect("a Direct3D 11 renderer");
@@ -148,7 +220,8 @@ fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result
         .renderer()
         .render_to_image(&d3d11_scene, WindowBackgroundAppearance::Opaque)
         .expect("Direct3D 11 renders");
-    let (d3d12_image, debug_layer_errors) = {
+    let d3d11_adapters = D3D11Log::adapters();
+    let (d3d12_image, debug_layer_errors, d3d12_adapter) = {
         let _one = one_d3d12_renderer();
         let mut d3d12 = D3D12Renderer::new_headless(size(), d3d12_font_params())
             .expect("a headless Direct3D 12 renderer");
@@ -156,11 +229,17 @@ fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result
         let image = d3d12
             .render_to_image(&d3d12_scene, WindowBackgroundAppearance::Opaque)
             .expect("Direct3D 12 renders");
-        (image, d3d12.debug_layer_errors())
+        (image, d3d12.debug_layer_errors(), d3d12.adapter_name())
     };
 
     let comparison = compare(&d3d12_image, &d3d11_image);
     eprintln!("{name:<28} {comparison}");
+    let adapters = format!(
+        "Direct3D 12 on {d3d12_adapter:?}, image {:016x}; Direct3D 11 log {d3d11_adapters:?}, image {:016x}",
+        image_hash(&d3d12_image),
+        image_hash(&d3d11_image)
+    );
+    eprintln!("{name:<28} {adapters}");
     // Two blank images would agree too.
     let colours: std::collections::HashSet<[u8; 4]> =
         d3d11_image.pixels().map(|pixel| pixel.0).collect();
@@ -173,7 +252,7 @@ fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result
         let directory = write_failure(name, &d3d12_image, &d3d11_image)
             .expect("the failure images are written");
         panic!(
-            "scene {name}: the renderers disagree: {comparison}; images in {}\n{}",
+            "scene {name}: the renderers disagree: {comparison}; images in {}\n{adapters}\n{}",
             directory.display(),
             worst_pixels(&d3d12_image, &d3d11_image)
         );

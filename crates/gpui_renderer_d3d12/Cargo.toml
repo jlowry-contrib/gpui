@@ -39,7 +39,13 @@ windows = { workspace = true, features = [
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 gpui_renderer_d3d11 = { workspace = true, features = ["test-support"] }
 image.workspace = true
-windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true
