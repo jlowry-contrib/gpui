@@ -39,5 +39,6 @@ naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
 # The headless renderer's trait, `PlatformHeadlessRenderer`, as the wgpu crate's tests take it.
 gpui = { path = "../../crates/gpui", default-features = false, package = "gpui", features = ["bench-support"] }
 image.workspace = true
-# The layout test reads the same WGSL's struct layouts.
-naga = { version = "31.0.1", features = ["wgsl-in"] }
+# The layout test reads the same WGSL's struct layouts; the custom-paint tests translate
+# their painters' WGSL to SPIR-V.
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }

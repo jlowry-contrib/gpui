@@ -1,6 +1,7 @@
 //! A Vulkan 1.3 renderer for GPUI on Linux and FreeBSD, for Wayland windows.
 #![cfg(any(target_os = "linux", target_os = "freebsd"))]
 
+mod custom_paint;
 mod frame;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod headless;
@@ -12,6 +13,10 @@ mod vulkan_atlas;
 mod vulkan_context;
 mod vulkan_renderer;
 
+pub use custom_paint::{
+    VulkanCustomPaint, VulkanCustomPaintInfo, VulkanCustomPainter, VulkanCustomPrepare,
+    VulkanCustomRenderingInfo, VulkanCustomTargets,
+};
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use headless::VulkanHeadlessRenderer;
 pub use vulkan_context::{CompositorGpuHint, GpuContext, VulkanContext};

@@ -157,6 +157,13 @@ impl FrameSlots {
         Ok(())
     }
 
+    /// The fence of the frame submitted last, for tests.
+    #[cfg(test)]
+    pub(crate) fn last_submitted_fence(&self) -> vk::Fence {
+        let last = (self.next + self.slots.len() - 1) % self.slots.len();
+        self.slots[last].fence
+    }
+
     /// Waits for every submitted frame to finish.
     pub(crate) fn wait_idle(&mut self) -> Result<()> {
         let fences: Vec<vk::Fence> = self

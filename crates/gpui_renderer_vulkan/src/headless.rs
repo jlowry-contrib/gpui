@@ -116,32 +116,106 @@ impl VulkanHeadlessRenderer {
         self.core.color_format()
     }
 
-    fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
-        self.ensure_render_target(size)?;
+    /// The render target, as the core draws into it, left ready for a copy out.
+    fn target(&self) -> Result<RenderTarget> {
         let target = self
             .render_target
             .as_ref()
             .context("the headless render target was not created")?;
-        let target = RenderTarget {
+        Ok(RenderTarget {
             image: target.image.image,
             view: target.image.view,
             format: target.image.format,
             extent: target.image.extent,
             layout_after: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        };
+        })
+    }
+
+    fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        self.ensure_render_target(size)?;
+        let target = self.target()?;
         self.core.draw(scene, target)
     }
 
-    /// Copies the render target back to the CPU, once its frame has run. Dimensions come
-    /// from the target itself, so the copy can never disagree with what was rendered.
-    fn read_image(&mut self) -> Result<image::RgbaImage> {
-        let target = self
-            .render_target
+    /// Renders each scene in a frame of its own, which also copies the target into a
+    /// readback buffer of its own, and waits only once every frame is submitted. Each
+    /// image's dimensions come from the target itself, so the copy can never disagree
+    /// with what was rendered.
+    pub(crate) fn render_frames_to_images(
+        &mut self,
+        scenes: &[&Scene],
+        size: Size<DevicePixels>,
+    ) -> Result<Vec<image::RgbaImage>> {
+        self.ensure_render_target(size)?;
+        let target = self.target()?;
+        let byte_size = u64::from(target.extent.width) * u64::from(target.extent.height) * 4;
+        let mut readbacks = Vec::with_capacity(scenes.len());
+        let rendered = (|| {
+            for scene in scenes {
+                let readback = GpuBuffer::with_location(
+                    self.core.device(),
+                    self.core.allocator(),
+                    byte_size,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuToCpu,
+                    "gpui headless readback",
+                )?;
+                let buffer = readback.buffer;
+                readbacks.push(readback);
+                self.core
+                    .draw_then(scene, target, &[], &[], |device, cmd| {
+                        record_copy_out(device, cmd, &target, buffer);
+                    })?;
+            }
+            anyhow::Ok(())
+        })();
+        // The readback buffers may go only once the frames that copy into them are done.
+        let waited = self.core.wait_idle();
+        rendered?;
+        waited?;
+        readbacks
+            .iter()
+            .map(|readback| {
+                let mut pixels = readback
+                    .mapped()
+                    .context("the readback buffer isn't mapped")?
+                    .to_vec();
+                if target.format == vk::Format::B8G8R8A8_UNORM {
+                    for pixel in pixels.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                }
+                image::RgbaImage::from_raw(target.extent.width, target.extent.height, pixels)
+                    .context("Failed to create image from headless pixel data")
+            })
+            .collect()
+    }
+
+    /// The drawing core, for tests.
+    #[cfg(test)]
+    pub(crate) fn core(&self) -> &DrawCore {
+        &self.core
+    }
+
+    /// Whether subpixel sprites are drawn with dual-source blending, for tests.
+    #[cfg(test)]
+    pub(crate) fn supports_dual_source_blending(&self) -> bool {
+        self.core.supports_dual_source_blending()
+    }
+
+    /// The validation error count of the renderer's context now, for tests.
+    #[cfg(test)]
+    pub(crate) fn validation_errors(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.gpu_context
+            .borrow()
             .as_ref()
-            .context("the headless render target was not created")?;
-        let (image, format, extent) =
-            (target.image.image, target.image.format, target.image.extent);
-        let size = u64::from(extent.width) * u64::from(extent.height) * 4;
+            .expect("the renderer's context")
+            .validation_errors()
+    }
+
+    /// Copies `size` bytes of `buffer` back to the host, once every frame has run.
+    #[cfg(test)]
+    pub(crate) fn read_buffer(&mut self, buffer: vk::Buffer, size: u64) -> Result<Vec<u8>> {
         let readback = GpuBuffer::with_location(
             self.core.device(),
             self.core.allocator(),
@@ -150,52 +224,104 @@ impl VulkanHeadlessRenderer {
             MemoryLocation::GpuToCpu,
             "gpui headless readback",
         )?;
-        let buffer = readback.buffer;
+        let readback_buffer = readback.buffer;
         self.core.submit_and_wait(|device, cmd| {
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                });
-            let to_host = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-            // SAFETY: the draw left the target in TRANSFER_SRC_OPTIMAL, with its writes
-            // visible to later commands; the buffer holds the whole image, tightly packed.
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            let region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size,
+            };
+            // SAFETY: both buffers are live and hold `size` bytes; the barriers order the
+            // copy after every earlier write and make it visible to the host.
             unsafe {
-                device.cmd_copy_image_to_buffer(
-                    cmd,
-                    image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    buffer,
-                    &[region],
-                );
                 device.cmd_pipeline_barrier2(
                     cmd,
-                    &vk::DependencyInfo::default().memory_barriers(&to_host),
+                    &vk::DependencyInfo::default().memory_barriers(&before),
+                );
+                device.cmd_copy_buffer(cmd, buffer, readback_buffer, &[region]);
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&to_host()),
                 );
             }
         })?;
-        let mut pixels = readback
+        Ok(readback
             .mapped()
             .context("the readback buffer isn't mapped")?
-            .to_vec();
-        if format == vk::Format::B8G8R8A8_UNORM {
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-        }
-        image::RgbaImage::from_raw(extent.width, extent.height, pixels)
-            .context("Failed to create image from headless pixel data")
+            .to_vec())
+    }
+
+    /// Recovers as from a lost device, for tests: a new context (with a new
+    /// `device_generation`), the atlas moved to it, and a new core. Everything made on the
+    /// old device goes before the old context.
+    #[cfg(test)]
+    pub(crate) fn simulate_device_loss(&mut self) -> Result<()> {
+        self.core.wait_idle()?;
+        self.render_target = None;
+        let context = VulkanContext::new(None, false)?;
+        let format = headless_target_format(&context)?;
+        let atlas = Arc::clone(self.core.atlas());
+        let core = DrawCore::new(&context, Arc::clone(&atlas), format, false, CLEAR_COLOR)?;
+        // The old core first, on the old device: it waits for its frames, destroys its
+        // objects and the atlas's images, and lets go of the painters it kept.
+        drop(std::mem::replace(&mut self.core, core));
+        atlas.handle_device_lost(&context);
+        // Then the old context. A painter still holding the old allocator, until it sees
+        // the new generation, makes the context leak its device, which is sound.
+        let old = self.gpu_context.borrow_mut().replace(context);
+        drop(old);
+        Ok(())
+    }
+}
+
+/// Makes a copy's writes visible to the host.
+fn to_host() -> [vk::MemoryBarrier2<'static>; 1] {
+    [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ)]
+}
+
+/// Records a copy of the whole target, in `TRANSFER_SRC_OPTIMAL` after the pass, into
+/// `buffer`, tightly packed, and makes it visible to the host.
+fn record_copy_out(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    target: &RenderTarget,
+    buffer: vk::Buffer,
+) {
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: target.extent.width,
+            height: target.extent.height,
+            depth: 1,
+        });
+    // SAFETY: the pass left the target in TRANSFER_SRC_OPTIMAL, with its writes visible to
+    // later commands; the buffer holds the whole image, tightly packed.
+    unsafe {
+        device.cmd_copy_image_to_buffer(
+            cmd,
+            target.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            buffer,
+            &[region],
+        );
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&to_host()),
+        );
     }
 }
 
@@ -214,8 +340,8 @@ impl gpui::PlatformHeadlessRenderer for VulkanHeadlessRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<image::RgbaImage> {
-        self.render(scene, size)?;
-        self.read_image()
+        let mut images = self.render_frames_to_images(&[scene], size)?;
+        images.pop().context("one frame was rendered")
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
@@ -249,27 +375,30 @@ fn headless_target_format(context: &VulkanContext) -> Result<vk::Format> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::VulkanContext;
     use crate::vulkan_atlas::tests::{atlas_allocations, image_key};
     use crate::vulkan_context::assert_no_validation_errors;
     use gpui::{
-        BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla,
-        PlatformHeadlessRenderer, Point, Quad, ScaledPixels, Scene, Shadow, Size, Underline,
+        AtlasKey, AtlasTile, BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges,
+        FontId, GlyphId, Hsla, MonochromeSprite, PaintedPath, PathBuilder,
+        PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderGlyphParams,
+        RenderSvgParams, ScaledPixels, Scene, Shadow, Size, SpriteAnimationId, SubpixelSprite,
+        TransformationMatrix, Underline,
     };
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
+    pub(crate) fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
             width: DevicePixels(width),
             height: DevicePixels(height),
         }
     }
 
-    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+    pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: Point {
                 x: x.into(),
@@ -282,7 +411,11 @@ mod tests {
         }
     }
 
-    fn quad(bounds: Bounds<ScaledPixels>, mask: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+    pub(crate) fn quad(
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        color: Hsla,
+    ) -> Quad {
         Quad {
             order: 0,
             border_style: BorderStyle::Solid,
@@ -302,7 +435,7 @@ mod tests {
 
     /// Channels are compared with a small tolerance so the assertions hold across
     /// drivers without pinning exact rasterizer output.
-    fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
+    pub(crate) fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
         let actual = image.get_pixel(x, y).0;
         assert!(
             actual
@@ -313,13 +446,13 @@ mod tests {
         );
     }
 
-    const RED: [u8; 4] = [255, 0, 0, 255];
-    const BLUE: [u8; 4] = [0, 0, 255, 255];
-    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    pub(crate) const RED: [u8; 4] = [255, 0, 0, 255];
+    pub(crate) const BLUE: [u8; 4] = [0, 0, 255, 255];
+    pub(crate) const BLACK: [u8; 4] = [0, 0, 0, 255];
 
     /// Drops `renderer`, then its context, and asserts that validation reported no error
     /// and that nothing still holds the context's allocator.
-    fn finish(renderer: VulkanHeadlessRenderer) {
+    pub(crate) fn finish(renderer: VulkanHeadlessRenderer) {
         let gpu_context = Rc::clone(&renderer.gpu_context);
         drop(renderer);
         let context = gpu_context
@@ -621,6 +754,199 @@ mod tests {
         assert_eq!(Rc::strong_count(&gpu_context), 1);
         let context = gpu_context.borrow_mut().take().expect("the shared context");
         assert_no_validation_errors(context);
+        Ok(())
+    }
+
+    fn content_mask(x: f32, y: f32, width: f32, height: f32) -> ContentMask<gpui::Pixels> {
+        ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(x), gpui::px(y)),
+                size: gpui::size(gpui::px(width), gpui::px(height)),
+            },
+        }
+    }
+
+    /// A 16×16 tile of `kind`, from `bytes`, in the renderer's atlas.
+    fn insert_tile(
+        renderer: &VulkanHeadlessRenderer,
+        key: AtlasKey,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<AtlasTile> {
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((device_size(16, 16), Cow::Owned(bytes.clone()))))
+            })?
+            .context("the tile should be allocated")
+    }
+
+    fn glyph_key(subpixel_rendering: bool) -> AtlasKey {
+        AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: gpui::px(16.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering,
+            dilation: 0,
+        })
+    }
+
+    /// A white subpixel glyph whose coverage is full in the red channel and none in the
+    /// others, at (8, 8), drawn over black.
+    fn red_coverage_subpixel_scene(renderer: &VulkanHeadlessRenderer) -> anyhow::Result<Scene> {
+        // The atlas takes BGRA bytes: red coverage is the third byte.
+        let tile = insert_tile(renderer, glyph_key(true), [0, 0, 255, 255].repeat(16 * 16))?;
+        let bounds = rect(8.0, 8.0, 16.0, 16.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::white(),
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.finish();
+        Ok(scene)
+    }
+
+    #[test]
+    fn a_path_is_filled_with_its_paint() -> anyhow::Result<()> {
+        let mut renderer = VulkanHeadlessRenderer::new()?;
+        let mut builder = PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(8.), gpui::px(8.)));
+        builder.line_to(gpui::point(gpui::px(40.), gpui::px(8.)));
+        builder.line_to(gpui::point(gpui::px(40.), gpui::px(24.)));
+        builder.line_to(gpui::point(gpui::px(8.), gpui::px(24.)));
+        builder.close();
+        let path = builder.build()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintedPath::new(
+            path,
+            1.0,
+            content_mask(0.0, 0.0, 64.0, 32.0),
+            gpui::blue().into(),
+        ));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+        assert_pixel(&image, 12, 12, BLUE);
+        assert_pixel(&image, 36, 20, BLUE);
+        assert_pixel(&image, 4, 4, BLACK);
+        assert_pixel(&image, 52, 16, BLACK);
+        assert_pixel(&image, 24, 28, BLACK);
+        finish(renderer);
+        Ok(())
+    }
+
+    #[test]
+    fn a_monochrome_sprite_takes_its_colour() -> anyhow::Result<()> {
+        let mut renderer = VulkanHeadlessRenderer::new()?;
+        // Full coverage in the top half, none in the bottom half.
+        let mut coverage = vec![255u8; 16 * 8];
+        coverage.extend(vec![0u8; 16 * 8]);
+        let key = AtlasKey::Svg(RenderSvgParams {
+            path: "square.svg".into(),
+            size: device_size(16, 16),
+        });
+        let tile = insert_tile(&renderer, key, coverage)?;
+        let bounds = rect(8.0, 8.0, 16.0, 16.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::red(),
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        assert_pixel(&image, 16, 10, RED);
+        assert_pixel(&image, 16, 21, BLACK);
+        assert_pixel(&image, 4, 4, BLACK);
+        assert_pixel(&image, 28, 10, BLACK);
+        finish(renderer);
+        Ok(())
+    }
+
+    #[test]
+    fn a_polychrome_sprite_draws_its_image() -> anyhow::Result<()> {
+        let mut renderer = VulkanHeadlessRenderer::new()?;
+        // BGRA: blue in the top half, green in the bottom half.
+        let mut pixels = [255u8, 0, 0, 255].repeat(16 * 8);
+        pixels.extend([0u8, 255, 0, 255].repeat(16 * 8));
+        let tile = insert_tile(&renderer, image_key(7), pixels)?;
+        let bounds = rect(8.0, 8.0, 16.0, 16.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        assert_pixel(&image, 16, 10, BLUE);
+        assert_pixel(&image, 16, 21, [0, 255, 0, 255]);
+        assert_pixel(&image, 4, 4, BLACK);
+        assert_pixel(&image, 28, 16, BLACK);
+        finish(renderer);
+        Ok(())
+    }
+
+    #[test]
+    fn a_subpixel_sprite_uses_dual_source_blending_when_supported() -> anyhow::Result<()> {
+        let mut renderer = VulkanHeadlessRenderer::new()?;
+        if !renderer.supports_dual_source_blending() {
+            eprintln!("skipped: the device has no dual-source blending");
+            finish(renderer);
+            return Ok(());
+        }
+        let scene = red_coverage_subpixel_scene(&renderer)?;
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        // Each channel blends by its own coverage: red only. A monochrome fallback would
+        // give grey or nothing, never red alone.
+        let [red, green, blue, _] = image.get_pixel(16, 16).0;
+        assert!(
+            red > 200 && green < 20 && blue < 20,
+            "subpixel {red} {green} {blue}"
+        );
+        assert_pixel(&image, 4, 4, BLACK);
+        drop(scene);
+        finish(renderer);
+        Ok(())
+    }
+
+    /// Blue-green-red panels: the same coverage lands in the blue channel.
+    #[test]
+    fn bgr_subpixel_layout_swaps_channels() -> anyhow::Result<()> {
+        let mut renderer = VulkanHeadlessRenderer::new()?;
+        if !renderer.supports_dual_source_blending() {
+            eprintln!("skipped: the device has no dual-source blending");
+            finish(renderer);
+            return Ok(());
+        }
+        renderer.core.set_subpixel_layout(true);
+        let scene = red_coverage_subpixel_scene(&renderer)?;
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        let [red, green, blue, _] = image.get_pixel(16, 16).0;
+        assert!(
+            blue > 200 && green < 20 && red < 20,
+            "BGR subpixel {red} {green} {blue}"
+        );
+        drop(scene);
+        finish(renderer);
         Ok(())
     }
 }
