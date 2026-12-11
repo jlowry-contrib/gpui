@@ -2518,6 +2518,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_renderer_vulkan"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "bytemuck",
+ "gpu-allocator",
+ "gpui",
+ "log",
+ "naga",
+]
+
+[[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
 dependencies = [

@@ -1,0 +1,31 @@
+[package]
+name = "gpui_renderer_vulkan"
+version = "0.3.0"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "A Vulkan renderer for GPUI on Linux (Wayland)"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_renderer_vulkan.rs"
+doctest = false
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+anyhow.workspace = true
+ash.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
+gpu-allocator.workspace = true
+gpui.workspace = true
+log.workspace = true
+
+[build-dependencies]
+# Translates upstream's WGSL into SPIR-V at build time; never a runtime dependency.
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
+
+[dev-dependencies]
+# The layout test reads the same WGSL's struct layouts.
+naga = { version = "31.0.1", features = ["wgsl-in"] }
