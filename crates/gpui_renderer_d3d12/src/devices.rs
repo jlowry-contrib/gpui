@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow};
-use gpu_allocator::d3d12::{Allocator, AllocatorCreateDesc, ID3D12DeviceVersion};
+use gpu_allocator::{
+    AllocationSizes,
+    d3d12::{Allocator, AllocatorCreateDesc, ID3D12DeviceVersion},
+};
 use windows::Win32::Graphics::{
     Direct3D::D3D_FEATURE_LEVEL_11_0,
     Direct3D12::{
@@ -90,16 +93,31 @@ fn adapter_kind(flags: u32, vendor_id: u32, device_id: u32, uma: bool) -> Adapte
 /// The device a renderer draws with.
 pub(crate) struct Devices {
     /// The adapter the device runs on.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "GPU specs come with the window renderer")
+    )]
     pub adapter: IDXGIAdapter1,
     /// The Direct3D 12 device, at feature level 11_0 or above.
     pub device: ID3D12Device,
     /// The device's one direct queue.
     pub queue: ID3D12CommandQueue,
     /// The adapter's description.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "GPU specs come with the window renderer")
+    )]
     pub info: AdapterInfo,
     /// The allocator for the device's resources.
     pub allocator: Arc<Mutex<Allocator>>,
     /// Which device this is: a new one after device loss has a higher generation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "device generations come with recovery and custom paint"
+        )
+    )]
     pub generation: u64,
 }
 
@@ -143,6 +161,10 @@ impl Devices {
     }
 
     /// Creates the device, queue and allocator on WARP.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests ask for WARP explicitly so far")
+    )]
     pub(crate) fn new_warp(generation: u64) -> Result<Self> {
         let debug_layer = enable_debug_layer();
         let factory = dxgi_factory(debug_layer)?;
@@ -178,7 +200,7 @@ impl Devices {
         let allocator = Allocator::new(&AllocatorCreateDesc {
             device: ID3D12DeviceVersion::Device(device.clone()),
             debug_settings: Default::default(),
-            allocation_sizes: Default::default(),
+            allocation_sizes: allocation_sizes(),
         })
         .context("Creating the allocator")?;
         Ok(Self {
@@ -193,7 +215,7 @@ impl Devices {
 
     /// The errors (and corruptions) the debug layer has recorded on the device. Empty
     /// when the debug layer is absent (Graphics Tools not installed).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn debug_layer_errors(&self) -> Vec<String> {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR,
@@ -236,8 +258,29 @@ impl Devices {
     }
 }
 
+/// The allocator's memory block sizes: 16 MiB to start, doubling as blocks are added, up to
+/// 256 MiB for device memory and 64 MiB for host memory.
+///
+/// gpu-allocator's defaults start at 256 MiB of device memory and 64 MiB of host memory
+/// for each kind of heap; a renderer then holds over half a gigabyte for a few megabytes
+/// of resources. On WARP that is system memory committed at once: eight headless
+/// renderers in one test process ran the Fusion VM (8 GB) out of memory.
+fn allocation_sizes() -> AllocationSizes {
+    const MIB: u64 = 1024 * 1024;
+    AllocationSizes::new(16 * MIB, 16 * MIB)
+        .with_max_device_memblock_size(256 * MIB)
+        .with_max_host_memblock_size(64 * MIB)
+}
+
 /// Runs `f` until it succeeds, at most five times, with a short pause between tries:
 /// a device lost may take a moment to come back.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "device-loss recovery comes with the window renderer"
+    )
+)]
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let mut attempt = 0;
     loop {

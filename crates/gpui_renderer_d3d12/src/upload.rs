@@ -40,6 +40,10 @@ const PAGE_GRANULARITY: u64 = 64 << 10;
 
 /// The state [`record_buffer_upload`] leaves a buffer in: every read-only use a buffer
 /// has in drawing.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "custom paint's write_buffer comes later")
+)]
 pub(crate) const BUFFER_STATE_AFTER_UPLOAD: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
         | D3D12_RESOURCE_STATE_INDEX_BUFFER.0
@@ -244,6 +248,10 @@ impl Drop for UploadArea {
 /// `state_before` is the buffer's state when the command list runs. Buffers decay to the
 /// common state at the end of each `ExecuteCommandLists`, so a buffer written in an
 /// earlier frame is in `D3D12_RESOURCE_STATE_COMMON`. Empty `data` records nothing.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "custom paint's write_buffer comes later")
+)]
 pub(crate) fn record_buffer_upload(
     list: &ID3D12GraphicsCommandList,
     area: &mut UploadArea,

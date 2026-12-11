@@ -15,6 +15,10 @@ pub(crate) enum ShaderModule {
 
 impl ShaderModule {
     /// Every module, in `build.rs`'s order.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests list every module")
+    )]
     pub(crate) const ALL: [Self; 8] = [
         Self::Quad,
         Self::OpaqueQuad,
@@ -36,6 +40,10 @@ pub(crate) enum ShaderStage {
 
 impl ShaderStage {
     /// Both stages.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests list every stage")
+    )]
     pub(crate) const ALL: [Self; 2] = [Self::Vertex, Self::Pixel];
 }
 

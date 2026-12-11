@@ -123,7 +123,15 @@ impl PendingUpload {
 /// The GPU side of an atlas texture: what drawing needs to sample it.
 pub(crate) struct AtlasGpuTexture {
     resource: GpuResource,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "custom paint and diagnostics read it later")
+    )]
     format: DXGI_FORMAT,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "custom paint and diagnostics read it later")
+    )]
     size: Size<DevicePixels>,
     bytes_per_pixel: u32,
     /// Whether an upload into it has been recorded, which leaves it in
@@ -142,16 +150,28 @@ impl AtlasGpuTexture {
 
     /// The texture's format: `R8_UNORM` (monochrome), `B8G8R8A8_UNORM` (polychrome) or
     /// `R8G8B8A8_UNORM` (subpixel).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for custom paint and diagnostics, later")
+    )]
     pub(crate) fn format(&self) -> DXGI_FORMAT {
         self.format
     }
 
     /// The texture's size in pixels.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for custom paint and diagnostics, later")
+    )]
     pub(crate) fn size(&self) -> Size<DevicePixels> {
         self.size
     }
 
     /// Bytes per pixel of [`format`](Self::format).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for custom paint and diagnostics, later")
+    )]
     pub(crate) fn bytes_per_pixel(&self) -> u32 {
         self.bytes_per_pixel
     }
@@ -238,6 +258,13 @@ impl D3D12Atlas {
 
     /// Empties the atlas for `devices`, the device that replaced a lost one. The old
     /// textures and pending uploads are dropped at once: the lost device runs nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "device-loss recovery comes with the window renderer"
+        )
+    )]
     pub(crate) fn handle_device_lost(&self, devices: &Devices) {
         let mut state = self.state.lock();
         *self.pending.lock() = Pending::default();

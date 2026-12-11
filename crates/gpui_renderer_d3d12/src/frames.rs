@@ -165,6 +165,12 @@ impl Frames {
         Ok(value)
     }
 
+    /// How many pages `slot`'s upload area holds.
+    #[cfg(test)]
+    pub(crate) fn upload_page_count(&self, slot: FrameSlot) -> usize {
+        self.slots[slot.0].upload.page_count()
+    }
+
     /// Waits for every submitted frame, then runs every deferred release. Refused while
     /// a frame is recording: that frame's deferred objects are for commands not yet
     /// submitted, so the GPU has yet to use them.

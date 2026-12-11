@@ -2503,6 +2503,7 @@ dependencies = [
  "find-msvc-tools",
  "gpu-allocator",
  "gpui",
+ "gpui_renderer_d3d11",
  "gpui_util",
  "image",
  "itertools 0.14.0",
