@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, PaintCustom, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -41,8 +42,9 @@ use windows::{
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
                 ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -64,6 +66,7 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
+use crate::custom_paint::{D3D11CustomPaint, D3D11CustomPaintContext, D3D11CustomPrepare};
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
@@ -115,6 +118,11 @@ struct DirectXResources {
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+
+    // GPUI's rasterizer state, and the states bound around custom painters.
+    rasterizer_state: ID3D11RasterizerState,
+    custom_rasterizer_state: ID3D11RasterizerState,
+    custom_depth_stencil_state: ID3D11DepthStencilState,
 }
 
 struct DirectXRenderPipelines {
@@ -421,6 +429,7 @@ impl D3D11Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        self.prepare_custom_painters(scene)?;
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
@@ -487,6 +496,7 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Customs(range) => self.draw_customs(&scene.customs[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -602,6 +612,128 @@ impl D3D11Renderer {
                 .RSSetViewports(Some(slice::from_ref(&viewport)))
         };
         Ok(())
+    }
+
+    /// Lets each custom painter in the scene update its resources, once per frame.
+    fn prepare_custom_painters(&self, scene: &Scene) -> Result<()> {
+        if scene.customs.is_empty() {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let prepare = D3D11CustomPrepare {
+            device: &devices.device,
+            context: &devices.device_context,
+            viewport_size: self.viewport_size(),
+        };
+        let mut prepared = Vec::<*const ()>::new();
+        for custom in &scene.customs {
+            let Some(paint) = custom.painter.downcast_ref::<D3D11CustomPaint>() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&paint.0) as *const ();
+            if !prepared.contains(&key) {
+                prepared.push(key);
+                paint.0.prepare(&prepare);
+            }
+        }
+        Ok(())
+    }
+
+    fn viewport_size(&self) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(self.width as i32),
+            height: DevicePixels(self.height as i32),
+        }
+    }
+
+    /// Runs custom painters at their place in the drawing order, each clipped to
+    /// its visible bounds, then rebinds the state GPUI's own draws rely on.
+    fn draw_customs(&self, customs: &[PaintCustom]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = &devices.device_context;
+        let viewport_width = resources.viewport.Width;
+        let viewport_height = resources.viewport.Height;
+        let viewport = Bounds {
+            origin: Default::default(),
+            size: Size {
+                width: ScaledPixels(viewport_width),
+                height: ScaledPixels(viewport_height),
+            },
+        };
+        unsafe {
+            context.RSSetState(&resources.custom_rasterizer_state);
+            context.OMSetDepthStencilState(&resources.custom_depth_stencil_state, 0);
+        }
+        for custom in customs {
+            let Some(paint) = custom.painter.downcast_ref::<D3D11CustomPaint>() else {
+                continue;
+            };
+            let visible = custom
+                .bounds
+                .intersect(&custom.content_mask.bounds)
+                .intersect(&viewport);
+            let scissor = RECT {
+                left: visible.origin.x.0.floor().max(0.0) as i32,
+                top: visible.origin.y.0.floor().max(0.0) as i32,
+                right: (visible.origin.x.0 + visible.size.width.0)
+                    .ceil()
+                    .min(viewport_width) as i32,
+                bottom: (visible.origin.y.0 + visible.size.height.0)
+                    .ceil()
+                    .min(viewport_height) as i32,
+            };
+            if scissor.right <= scissor.left || scissor.bottom <= scissor.top {
+                continue;
+            }
+            unsafe {
+                context.RSSetScissorRects(Some(slice::from_ref(&scissor)));
+                context.OMSetDepthStencilState(&resources.custom_depth_stencil_state, 0);
+            }
+            paint.0.paint(&D3D11CustomPaintContext {
+                device: &devices.device,
+                context,
+                bounds: custom.bounds,
+                visible_bounds: visible,
+                viewport_size: self.viewport_size(),
+                depth_stencil_state: &resources.custom_depth_stencil_state,
+            });
+        }
+        self.restore_after_custom_paint(context, resources);
+        Ok(())
+    }
+
+    /// Rebinds what GPUI binds once per frame and a custom painter may have
+    /// replaced. Per-draw state (shaders, topology, blend, depth, instance
+    /// buffers, sprite textures and samplers) is set again by each draw.
+    fn restore_after_custom_paint(
+        &self,
+        context: &ID3D11DeviceContext,
+        resources: &DirectXResources,
+    ) {
+        let path_buffers = [
+            self.pipelines.path_curves.view.clone(),
+            self.pipelines.path_paints.view.clone(),
+        ];
+        unsafe {
+            context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            context.RSSetState(&resources.rasterizer_state);
+            context.IASetInputLayout(None);
+            context.GSSetShader(None, None);
+            context.HSSetShader(None, None);
+            context.DSSetShader(None, None);
+            context
+                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            context
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+            context
+                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            context.VSSetShaderResources(2, Some(&path_buffers));
+            context.PSSetShaderResources(2, Some(&path_buffers));
+        }
     }
 
     fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
@@ -974,7 +1106,11 @@ impl DirectXResources {
             depth_stencil_view,
             viewport,
         ) = create_resources(devices, &swap_chain, width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        let rasterizer_state = create_rasterizer_state(&devices.device, false)?;
+        unsafe { devices.device_context.RSSetState(&rasterizer_state) };
+        let custom_rasterizer_state = create_rasterizer_state(&devices.device, true)?;
+        let custom_depth_stencil_state =
+            create_depth_stencil_state(&devices.device, D3D11_DEPTH_WRITE_MASK_ZERO)?;
 
         Ok(Self {
             swap_chain,
@@ -983,6 +1119,9 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
+            rasterizer_state,
+            custom_rasterizer_state,
+            custom_depth_stencil_state,
         })
     }
 
@@ -1528,7 +1667,7 @@ fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device, scissor: bool) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1537,17 +1676,15 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
+    unsafe {
         let mut state = None;
         device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+        Ok(state.unwrap())
+    }
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc

@@ -1,9 +1,12 @@
+use crate::custom_paint::{
+    MetalCustomPaint, MetalCustomPaintContext, MetalCustomPrepare, MetalCustomTargets,
+};
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintCustom, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -23,11 +26,12 @@ use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLTriangleFillMode, MTLViewport,
+    MTLWinding,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -717,6 +721,8 @@ impl MetalRenderer {
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
+        let custom_targets = custom_targets(texture);
+        self.prepare_custom_painters(scene, &command_buffer, custom_targets, viewport_size);
 
         let command_encoder = new_command_encoder_for_texture(
             &command_buffer,
@@ -821,6 +827,13 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                PrimitiveBatch::Customs(range) => self.draw_customs(
+                    &scene.customs[range],
+                    custom_targets,
+                    viewport_size,
+                    depth_scale,
+                    &command_encoder,
+                ),
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
@@ -828,6 +841,87 @@ impl MetalRenderer {
         command_encoder.endEncoding();
 
         Ok(command_buffer)
+    }
+
+    /// Lets each custom painter in the scene update its resources, once per
+    /// frame, before the render pass is encoded.
+    fn prepare_custom_painters(
+        &self,
+        scene: &Scene,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        targets: MetalCustomTargets,
+        viewport_size: Size<DevicePixels>,
+    ) {
+        if scene.customs.is_empty() {
+            return;
+        }
+        let prepare = MetalCustomPrepare {
+            device: &self.device,
+            command_buffer,
+            targets,
+            viewport_size,
+        };
+        let mut prepared = Vec::<*const ()>::new();
+        for custom in &scene.customs {
+            let Some(paint) = custom.painter.downcast_ref::<MetalCustomPaint>() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&paint.0) as *const ();
+            if !prepared.contains(&key) {
+                prepared.push(key);
+                paint.0.prepare(&prepare);
+            }
+        }
+    }
+
+    /// Runs custom painters at their place in the drawing order, each clipped
+    /// to its visible bounds, then restores the state GPUI's own draws rely on.
+    fn draw_customs(
+        &self,
+        customs: &[PaintCustom],
+        targets: MetalCustomTargets,
+        viewport_size: Size<DevicePixels>,
+        depth_scale: f32,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        let width = i32::from(viewport_size.width).max(0) as usize;
+        let height = i32::from(viewport_size.height).max(0) as usize;
+        let viewport = Bounds {
+            origin: Default::default(),
+            size: Size {
+                width: ScaledPixels(width as f32),
+                height: ScaledPixels(height as f32),
+            },
+        };
+        let mut painted = false;
+        for custom in customs {
+            let Some(paint) = custom.painter.downcast_ref::<MetalCustomPaint>() else {
+                continue;
+            };
+            let visible = custom
+                .bounds
+                .intersect(&custom.content_mask.bounds)
+                .intersect(&viewport);
+            let Some(scissor) = scissor_rect(visible, width, height) else {
+                continue;
+            };
+            command_encoder.setScissorRect(scissor);
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+            paint.0.paint(&MetalCustomPaintContext {
+                device: &self.device,
+                encoder: command_encoder,
+                bounds: custom.bounds,
+                visible_bounds: visible,
+                viewport_size,
+                targets,
+                depth_stencil_state: &self.depth_test_state,
+            });
+            painted = true;
+        }
+        if painted {
+            restore_after_custom_paint(command_encoder, viewport_size, depth_scale, width, height);
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        }
     }
 
     fn depth_texture_matching(
@@ -1282,6 +1376,76 @@ impl MetalRenderer {
             }
         }
         Ok(())
+    }
+}
+
+/// What custom painters drawing into `texture` must agree with: GPUI's pass has
+/// no multisampling, and its depth attachment is tested with `Greater`
+/// (reversed Z), as `build_depth_stencil_state` sets up.
+fn custom_targets(texture: &ProtocolObject<dyn MTLTexture>) -> MetalCustomTargets {
+    MetalCustomTargets {
+        color_format: texture.pixelFormat(),
+        depth_format: MTLPixelFormat::Depth32Float,
+        depth_compare: MTLCompareFunction::Greater,
+        sample_count: 1,
+    }
+}
+
+/// The whole-pixel rectangle covering `visible`, within a `width`×`height`
+/// target, or `None` if it covers no pixel.
+fn scissor_rect(
+    visible: Bounds<ScaledPixels>,
+    width: usize,
+    height: usize,
+) -> Option<MTLScissorRect> {
+    let left = visible.origin.x.0.floor().max(0.0) as usize;
+    let top = visible.origin.y.0.floor().max(0.0) as usize;
+    let right = ((visible.origin.x.0 + visible.size.width.0).ceil().max(0.0) as usize).min(width);
+    let bottom =
+        ((visible.origin.y.0 + visible.size.height.0).ceil().max(0.0) as usize).min(height);
+    (right > left && bottom > top).then(|| MTLScissorRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+/// Resets what a custom painter may have changed and GPUI does not set again
+/// for each draw: the scissor, the raster state, and the vertex bytes bound
+/// once per pass. Pipelines, per-primitive slots and the viewport are set by
+/// every batch; the caller rebinds the depth-stencil state.
+fn restore_after_custom_paint(
+    command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    viewport_size: Size<DevicePixels>,
+    depth_scale: f32,
+    width: usize,
+    height: usize,
+) {
+    command_encoder.setScissorRect(MTLScissorRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    });
+    command_encoder.setCullMode(MTLCullMode::None);
+    command_encoder.setFrontFacingWinding(MTLWinding::Clockwise);
+    command_encoder.setTriangleFillMode(MTLTriangleFillMode::Fill);
+    command_encoder.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+    command_encoder.setDepthClipMode(MTLDepthClipMode::Clip);
+    // SAFETY: Metal copies both values, which match every vertex shader's
+    // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&viewport_size).cast(),
+            mem::size_of_val(&viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&depth_scale).cast(),
+            mem::size_of_val(&depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
     }
 }
 
@@ -1778,6 +1942,127 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    /// Fills whatever it is asked to paint with opaque green, counting calls.
+    #[derive(Default)]
+    struct SolidPainter {
+        prepares: std::sync::atomic::AtomicUsize,
+        paints: std::sync::atomic::AtomicUsize,
+        pipeline: Mutex<Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
+    }
+
+    impl crate::MetalCustomPainter for SolidPainter {
+        fn prepare(&self, cx: &MetalCustomPrepare<'_>) {
+            self.prepares
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let source = "#include <metal_stdlib>\n\
+                using namespace metal;\n\
+                vertex float4 solid_vertex(uint i [[vertex_id]]) {\n\
+                    return float4(float(i & 1) * 2.0 - 1.0, float(i >> 1) * 2.0 - 1.0, 0.0, 1.0);\n\
+                }\n\
+                fragment float4 solid_fragment() { return float4(0.0, 1.0, 0.0, 1.0); }\n";
+            let library = cx
+                .device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+                .expect("compiling the test shader");
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            for (name, vertex) in [("solid_vertex", true), ("solid_fragment", false)] {
+                let function = library
+                    .newFunctionWithName(&NSString::from_str(name))
+                    .expect("test shader function");
+                if vertex {
+                    descriptor.setVertexFunction(Some(&function));
+                } else {
+                    descriptor.setFragmentFunction(Some(&function));
+                }
+            }
+            cx.targets.configure(&descriptor);
+            *self.pipeline.lock() = Some(
+                cx.device
+                    .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                    .expect("creating the test pipeline"),
+            );
+        }
+
+        fn paint(&self, cx: &MetalCustomPaintContext<'_>) {
+            self.paints
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pipeline = self.pipeline.lock();
+            cx.encoder
+                .setRenderPipelineState(pipeline.as_ref().expect("prepared"));
+            // SAFETY: four vertices of a strip, with no buffers to read.
+            unsafe {
+                cx.encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_painters_draw_in_order_within_their_bounds() -> Result<()> {
+        let rect = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: Point {
+                x: ScaledPixels(x),
+                y: ScaledPixels(y),
+            },
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let painter = Arc::new(SolidPainter::default());
+        let paint = MetalCustomPaint::new(painter.clone());
+        let mut scene = Scene::default();
+        // One painter in two places, then an opaque quad over part of the first.
+        for bounds in [rect(0.0, 0.0, 16.0, 16.0), rect(0.0, 16.0, 16.0, 16.0)] {
+            scene.insert_primitive(PaintCustom {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                painter: paint.clone(),
+            });
+        }
+        let quad = rect(8.0, 0.0, 8.0, 8.0);
+        scene.insert_primitive(gpui::Quad {
+            bounds: quad,
+            content_mask: ContentMask { bounds: quad },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(32), DevicePixels(32)))?;
+
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(painter.prepares.load(Relaxed), 1, "prepared once per frame");
+        assert_eq!(
+            painter.paints.load(Relaxed),
+            2,
+            "painted once per primitive"
+        );
+        let green = image::Rgba([0, 255, 0, 255]);
+        assert_eq!(*image.get_pixel(4, 4), green, "first primitive");
+        assert_eq!(*image.get_pixel(4, 28), green, "second primitive");
+        let covered = image.get_pixel(12, 4);
+        assert!(
+            covered[0] > 200 && covered[1] < 50,
+            "quad over the painter: {covered:?}"
+        );
+        assert_ne!(
+            *image.get_pixel(24, 4),
+            green,
+            "outside the painter's bounds"
+        );
+        assert_ne!(
+            *image.get_pixel(24, 28),
+            green,
+            "outside the painter's bounds"
+        );
         Ok(())
     }
 

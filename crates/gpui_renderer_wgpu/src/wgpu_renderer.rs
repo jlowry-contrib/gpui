@@ -1,4 +1,7 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{
+    CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, WgpuCustomPaint,
+    WgpuCustomPaintInfo, WgpuCustomPrepare, WgpuCustomTargets,
+};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -225,6 +228,8 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    /// The format of the main pass's color attachment, for custom painters.
+    color_format: wgpu::TextureFormat,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -1301,6 +1306,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            color_format: target_format,
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1319,6 +1325,7 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.color_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1430,6 +1437,32 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+
+        let custom_targets = WgpuCustomTargets {
+            color_format: self.color_format,
+            depth_format: DEPTH_FORMAT,
+            depth_compare: wgpu::CompareFunction::Greater,
+            sample_count: 1,
+        };
+        // Each painter prepares once, however often it was painted.
+        let mut prepared: SmallVec<[*const (); 4]> = SmallVec::new();
+        for custom in &scene.customs {
+            let Some(paint) = custom.painter.downcast_ref::<WgpuCustomPaint>() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&paint.0) as *const ();
+            if prepared.contains(&key) {
+                continue;
+            }
+            prepared.push(key);
+            paint.0.prepare(&mut WgpuCustomPrepare {
+                device: &self.resources().device,
+                queue: &self.resources().queue,
+                encoder: &mut encoder,
+                targets: custom_targets,
+                viewport_size: size,
+            });
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1560,6 +1593,50 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Customs(range) => {
+                        let viewport = Bounds {
+                            origin: Default::default(),
+                            size: Size {
+                                width: ScaledPixels(viewport_width),
+                                height: ScaledPixels(viewport_height),
+                            },
+                        };
+                        for custom in &scene.customs[range] {
+                            let Some(paint) = custom.painter.downcast_ref::<WgpuCustomPaint>()
+                            else {
+                                continue;
+                            };
+                            let visible = custom
+                                .bounds
+                                .intersect(&custom.content_mask.bounds)
+                                .intersect(&viewport);
+                            let x = visible.origin.x.0.floor().max(0.0) as u32;
+                            let y = visible.origin.y.0.floor().max(0.0) as u32;
+                            let right = (visible.origin.x.0 + visible.size.width.0)
+                                .ceil()
+                                .min(viewport_width) as u32;
+                            let bottom = (visible.origin.y.0 + visible.size.height.0)
+                                .ceil()
+                                .min(viewport_height)
+                                as u32;
+                            if right <= x || bottom <= y {
+                                continue;
+                            }
+                            pass.set_scissor_rect(x, y, right - x, bottom - y);
+                            paint.0.paint(
+                                &mut pass,
+                                &WgpuCustomPaintInfo {
+                                    bounds: custom.bounds,
+                                    visible_bounds: visible,
+                                    viewport_size: size,
+                                    targets: custom_targets,
+                                },
+                            );
+                        }
+                        // Put back what the painters may have changed.
+                        pass.set_scissor_rect(0, 0, viewport_width as u32, viewport_height as u32);
+                        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -3254,5 +3331,259 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod custom_paint_tests {
+    use super::*;
+    use crate::{WgpuCustomPainter, WgpuCustomPrepare};
+    use gpui::{
+        BorderStyle, ContentMask, Corners, Edges, Hsla, PaintCustom, PlatformHeadlessRenderer,
+        Point, Quad,
+    };
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fills whatever it is given with one opaque color.
+    struct Fill {
+        color: [f32; 4],
+        pipeline: Mutex<Option<wgpu::RenderPipeline>>,
+        prepares: AtomicUsize,
+    }
+
+    impl Fill {
+        fn new(color: [f32; 4]) -> Arc<Self> {
+            Arc::new(Self {
+                color,
+                pipeline: Mutex::new(None),
+                prepares: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl WgpuCustomPainter for Fill {
+        fn prepare(&self, cx: &mut WgpuCustomPrepare<'_>) {
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+            let mut pipeline = self.pipeline.lock().unwrap();
+            if pipeline.is_some() {
+                return;
+            }
+            let [r, g, b, a] = self.color;
+            let source = format!(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(f32(i & 1u) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0, 0.0, 1.0);
+                }}
+                @fragment fn fs() -> @location(0) vec4<f32> {{
+                    return vec4<f32>({r:?}, {g:?}, {b:?}, {a:?});
+                }}"
+            );
+            let module = cx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fill"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            *pipeline = Some(
+                cx.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("fill"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(cx.targets.color_format.into())],
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleStrip,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(cx.targets.depth_stencil_state()),
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    }),
+            );
+        }
+
+        fn paint(&self, pass: &mut wgpu::RenderPass<'_>, _info: &crate::WgpuCustomPaintInfo) {
+            let pipeline = self.pipeline.lock().unwrap();
+            pass.set_pipeline(pipeline.as_ref().unwrap());
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        }
+    }
+
+    fn custom(
+        bounds: Bounds<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        fill: &Arc<Fill>,
+    ) -> PaintCustom {
+        PaintCustom {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds: mask },
+            painter: crate::WgpuCustomPaint::new(fill.clone()),
+        }
+    }
+
+    fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: color,
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    fn size(width: i32, height: i32) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        }
+    }
+
+    fn pixel(image: &image::RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        image.get_pixel(x, y).0
+    }
+
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn custom_paint_draws_inside_its_bounds_only() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let fill = Fill::new([0.0, 1.0, 0.0, 1.0]);
+        let mut scene = Scene::default();
+        let bounds = rect(16.0, 8.0, 32.0, 16.0);
+        scene.insert_primitive(custom(bounds, bounds, &fill));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, size(64, 32))?;
+        assert_eq!(pixel(&image, 20, 12), GREEN);
+        assert_eq!(pixel(&image, 47, 23), GREEN);
+        assert_ne!(pixel(&image, 8, 12), GREEN);
+        assert_ne!(pixel(&image, 52, 12), GREEN);
+        assert_ne!(pixel(&image, 20, 28), GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_paint_is_clipped_to_its_content_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let fill = Fill::new([0.0, 1.0, 0.0, 1.0]);
+        let mut scene = Scene::default();
+        scene.insert_primitive(custom(
+            rect(0.0, 0.0, 64.0, 32.0),
+            rect(0.0, 0.0, 32.0, 32.0),
+            &fill,
+        ));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, size(64, 32))?;
+        assert_eq!(pixel(&image, 16, 16), GREEN);
+        assert_ne!(pixel(&image, 48, 16), GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_paint_keeps_its_place_in_the_drawing_order() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let fill = Fill::new([0.0, 1.0, 0.0, 1.0]);
+        let mut scene = Scene::default();
+        // Under the map, then the map, then over it: red is hidden where they
+        // overlap, blue shows.
+        scene.insert_primitive(quad(rect(0.0, 0.0, 24.0, 32.0), gpui::red()));
+        scene.insert_primitive(custom(
+            rect(8.0, 0.0, 48.0, 32.0),
+            rect(8.0, 0.0, 48.0, 32.0),
+            &fill,
+        ));
+        scene.insert_primitive(quad(rect(40.0, 0.0, 24.0, 32.0), gpui::blue()));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, size(64, 32))?;
+        assert_eq!(pixel(&image, 4, 16), RED);
+        assert_eq!(pixel(&image, 16, 16), GREEN);
+        assert_eq!(pixel(&image, 32, 16), GREEN);
+        assert_eq!(pixel(&image, 48, 16), BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn gpui_draws_normally_after_a_custom_paint() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let fill = Fill::new([0.0, 1.0, 0.0, 1.0]);
+        let mut scene = Scene::default();
+        scene.insert_primitive(custom(
+            rect(0.0, 0.0, 32.0, 32.0),
+            rect(0.0, 0.0, 32.0, 32.0),
+            &fill,
+        ));
+        // Overlaps the custom primitive, so it is drawn in a later batch, after
+        // the painter has replaced the pipeline, bind group 0 and the scissor.
+        scene.insert_primitive(quad(rect(16.0, 0.0, 48.0, 32.0), gpui::blue()));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, size(64, 32))?;
+        assert_eq!(pixel(&image, 8, 16), GREEN);
+        assert_eq!(pixel(&image, 24, 16), BLUE);
+        assert_eq!(pixel(&image, 56, 16), BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn each_painter_prepares_once_per_frame() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let fill = Fill::new([0.0, 1.0, 0.0, 1.0]);
+        let other = Fill::new([1.0, 0.0, 0.0, 1.0]);
+        let mut scene = Scene::default();
+        scene.insert_primitive(custom(
+            rect(0.0, 0.0, 16.0, 16.0),
+            rect(0.0, 0.0, 16.0, 16.0),
+            &fill,
+        ));
+        scene.insert_primitive(custom(
+            rect(32.0, 0.0, 16.0, 16.0),
+            rect(32.0, 0.0, 16.0, 16.0),
+            &fill,
+        ));
+        scene.insert_primitive(custom(
+            rect(0.0, 16.0, 16.0, 16.0),
+            rect(0.0, 16.0, 16.0, 16.0),
+            &other,
+        ));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, size(64, 32))?;
+        assert_eq!(fill.prepares.load(Ordering::SeqCst), 1);
+        assert_eq!(other.prepares.load(Ordering::SeqCst), 1);
+        assert_eq!(pixel(&image, 40, 8), GREEN);
+        assert_eq!(pixel(&image, 8, 24), RED);
+        Ok(())
     }
 }

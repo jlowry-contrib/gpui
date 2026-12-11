@@ -63,6 +63,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub customs: Vec<PaintCustom>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -82,6 +83,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.customs.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -276,6 +278,10 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface);
             }
+            Primitive::Custom(mut custom) => {
+                custom.order = order;
+                self.customs.push(custom);
+            }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
                 ..native_view
@@ -320,6 +326,7 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.customs.sort_by_key(|custom| custom.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -387,6 +394,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            customs_start: 0,
+            customs_iter: self.customs.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -462,6 +471,7 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    Custom,
     NativeView,
 }
 
@@ -499,6 +509,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    Custom(PaintCustom),
     NativeView(PaintNativeView),
 }
 
@@ -514,6 +525,7 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            Primitive::Custom(_) => PrimitiveKind::Custom,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -528,6 +540,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::Custom(custom) => &custom.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -556,6 +569,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::Custom(custom) => &custom.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -585,6 +599,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    customs_start: usize,
+    customs_iter: Peekable<slice::Iter<'a, PaintCustom>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -622,6 +638,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.customs_iter.peek().map(|custom| custom.order),
+                PrimitiveKind::Custom,
             ),
             (
                 self.native_views_iter
@@ -774,6 +794,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::Custom => {
+                let customs_start = self.customs_start;
+                let mut customs_end = customs_start + 1;
+                self.customs_iter.next();
+                while self
+                    .customs_iter
+                    .next_if(|custom| (custom.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    customs_end += 1;
+                }
+                self.customs_start = customs_end;
+                Some(PrimitiveBatch::Customs(customs_start..customs_end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -822,6 +856,8 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    /// Primitives drawn by the application's own code: see [`PaintCustom`].
+    Customs(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -855,6 +891,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::Customs(range) => format!("customs ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1177,6 +1214,42 @@ pub struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// A rectangle the application draws itself, with the renderer's own graphics API.
+///
+/// GPUI knows nothing about what is drawn: `painter` is handed to the platform
+/// renderer, which downcasts it to the painter type it understands
+/// (`gpui_wgpu::WgpuCustomPaint`, `gpui_d3d11::D3D11CustomPaint` or
+/// `gpui_apple::MetalCustomPaint`) and calls it in the middle of its main render
+/// pass, at this primitive's place in the drawing order. A renderer that does
+/// not recognise the painter draws nothing.
+#[derive(Clone)]
+pub struct PaintCustom {
+    /// The primitive's position among the scene's other primitives.
+    pub order: DrawOrder,
+    /// Where the painter draws, in device pixels, before clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The clip applied to the painter.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The renderer-specific painter.
+    pub painter: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl Debug for PaintCustom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaintCustom")
+            .field("order", &self.order)
+            .field("bounds", &self.bounds)
+            .field("content_mask", &self.content_mask)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<PaintCustom> for Primitive {
+    fn from(custom: PaintCustom) -> Self {
+        Primitive::Custom(custom)
     }
 }
 

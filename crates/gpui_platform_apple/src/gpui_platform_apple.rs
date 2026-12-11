@@ -5,6 +5,7 @@
 //! owns GPU resources, text rendering, Keychain access, and thermal notifications
 //! while leaving application lifecycle, windowing, and input to each platform backend.
 
+mod custom_paint;
 mod dispatcher;
 pub mod display_link;
 pub mod keychain;
@@ -19,6 +20,10 @@ mod text_system;
 
 use objc2::MainThreadMarker;
 
+pub use custom_paint::{
+    MetalCustomPaint, MetalCustomPaintContext, MetalCustomPainter, MetalCustomPrepare,
+    MetalCustomTargets,
+};
 pub use dispatcher::{AppleActivity, AppleDispatcher};
 #[cfg(feature = "font-kit")]
 pub use text_system::AppleTextSystem;

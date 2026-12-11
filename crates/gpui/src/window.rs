@@ -6028,6 +6028,35 @@ impl Window {
         Ok(())
     }
 
+    /// Paint a rectangle that the application draws itself with the platform
+    /// renderer's graphics API, at the current place in the drawing order.
+    ///
+    /// `painter` is opaque to GPUI. The platform renderer downcasts it to the
+    /// painter type it supports (`gpui_wgpu::WgpuCustomPaint`,
+    /// `gpui_d3d11::D3D11CustomPaint` or `gpui_apple::MetalCustomPaint`) and
+    /// calls it during its main render pass, clipped to `bounds` and the current
+    /// content mask. Renderers that do not recognise the painter skip it.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_custom(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        painter: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        use crate::PaintCustom;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintCustom {
+            order: 0,
+            bounds,
+            content_mask,
+            painter,
+        });
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

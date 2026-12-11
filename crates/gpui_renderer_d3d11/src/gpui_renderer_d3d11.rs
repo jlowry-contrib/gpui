@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+mod custom_paint;
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
@@ -13,6 +14,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
+pub use custom_paint::{
+    D3D11CustomPaint, D3D11CustomPaintContext, D3D11CustomPainter, D3D11CustomPrepare,
+};
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
 
