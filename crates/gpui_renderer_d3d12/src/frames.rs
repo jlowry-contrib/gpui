@@ -165,8 +165,19 @@ impl Frames {
         Ok(value)
     }
 
+    /// The fence's completed value and the last value signalled on it: equal when no
+    /// frame is in flight.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn fence_values(&self) -> (u64, u64) {
+        // SAFETY: plain COM call on a valid fence.
+        (
+            unsafe { self.fence.GetCompletedValue() },
+            self.last_signalled,
+        )
+    }
+
     /// How many pages `slot`'s upload area holds.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn upload_page_count(&self, slot: FrameSlot) -> usize {
         self.slots[slot.0].upload.page_count()
     }

@@ -15,9 +15,10 @@ use gpu_allocator::{
     d3d12::{ResourceCategory, ResourceCreateDesc, ResourceStateOrBarrierLayout, ResourceType},
 };
 use gpui::{
-    AtlasTextureId, DevicePixels, PaintedPath, PlatformAtlas, PrimitiveBatch, Scene, Size,
-    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, PaintedPath, PlatformAtlas, PrimitiveBatch, Scene,
+    Size, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
+use gpui_util::ResultExt as _;
 use windows::Win32::{
     Foundation::RECT,
     Graphics::{
@@ -33,19 +34,24 @@ use windows::Win32::{
             D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
             D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            D3D12_VIEWPORT, ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList,
-            ID3D12PipelineState, ID3D12Resource,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_VIEWPORT,
+            ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
+            ID3D12Resource,
         },
-        Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+        Dxgi::{
+            Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+            IDXGIDevice,
+        },
     },
 };
+use windows::core::Interface as _;
 
 use crate::{
-    FontRenderingParams,
+    FontRenderingParams, Shared,
     atlas::{AtlasGpuTexture, D3D12Atlas},
-    devices::Devices,
+    devices::{AdapterKind, Devices},
     frames::{FRAMES_IN_FLIGHT, FrameSlot, Frames},
     pipelines::{
         BATCH_PARAMS_VALUES, BatchParams, DEPTH_FORMAT, GLOBAL_PARAMS_VALUES, GlobalParams,
@@ -53,6 +59,7 @@ use crate::{
         ROOT_PATH_CURVES, ROOT_PATH_PAINTS, ROOT_SPRITE_TEXTURE,
     },
     resource::GpuResource,
+    swap_chain::{SwapChain, WindowHandle},
     upload::{UploadArea, placed_footprint, subresource_index, transition},
 };
 
@@ -73,6 +80,10 @@ pub(crate) const INITIAL_SPRITE_DESCRIPTORS: u32 = 64;
 /// has already marked that frame's tiles uploaded, so the device's resources, the
 /// atlas's included, must be rebuilt before drawing again.
 ///
+/// A window's renderer ([`D3D12Session::create_renderer`](crate::D3D12Session::create_renderer))
+/// draws into the window's swap chain; the renderers of one session share its device,
+/// queue and allocator, each with its own frames, atlas and swap chain.
+///
 /// `Send`: it may be moved to, and draw from, another thread.
 ///
 /// WARP has a bug here, not this crate: several threads each creating a device's objects,
@@ -83,22 +94,56 @@ pub(crate) const INITIAL_SPRITE_DESCRIPTORS: u32 = 64;
 /// did. So renderers drawing different scenes on several threads at once may crash on
 /// WARP; one at a time, or on one thread, they don't.
 pub struct D3D12Renderer {
+    /// Everything made on the device; `None` from a device loss until the new device's
+    /// objects are made ([`D3D12Session::recover_renderer`](crate::D3D12Session::recover_renderer)).
+    gpu: Option<Gpu>,
+    atlas: Arc<D3D12Atlas>,
+    /// The session's devices, shared with its other renderers.
+    shared: Arc<Shared>,
+    output: Output,
+    font_rendering_params: FontRenderingParams,
+    /// The size last asked for; 0 × 0 (a minimised or empty window) draws nothing.
+    width: u32,
+    height: u32,
+    /// Whether to skip drawing after device-loss recovery, until the scene is rebuilt
+    /// with the new device's atlas ([`mark_drawable`](Self::mark_drawable)): a scene from
+    /// before refers to tiles the new atlas lacks.
+    skip_draws: bool,
+}
+
+/// What a renderer has made on its device, all of it released together on device loss:
+/// a removed Direct3D 12 device can't be replaced on its adapter while anything still
+/// holds it, its child objects included.
+struct Gpu {
     // Dropped first: `Frames`' `Drop` waits for the GPU, so everything below, which a
     // frame may still use, outlives the frames that use it.
     frames: Frames,
-    atlas: Arc<D3D12Atlas>,
     pipelines: Pipelines,
     /// Each slot's shader-visible heap of sprite texture SRVs.
     sprite_heaps: [Option<SpriteHeap>; FRAMES_IN_FLIGHT],
     /// The atlas textures the frame being recorded draws from, kept to its fence.
     frame_textures: Vec<Arc<AtlasGpuTexture>>,
     target: Target,
-    /// The copy of the target `render_to_image` reads, made at its first call.
+    /// The copy of the target `render_to_image` reads, made at its first call after
+    /// each resize.
     readback: Option<Readback>,
-    font_rendering_params: FontRenderingParams,
-    width: u32,
-    height: u32,
     devices: Devices,
+}
+
+/// Where a renderer's frames go.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Output {
+    /// The renderer's own texture, read back by `render_to_image`.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "only the headless renderer draws into a texture")
+    )]
+    Texture,
+    /// A window's swap chain, for DirectComposition when `composition`.
+    Window {
+        window: WindowHandle,
+        composition: bool,
+    },
 }
 
 impl D3D12Renderer {
@@ -109,12 +154,14 @@ impl D3D12Renderer {
         size: Size<DevicePixels>,
         font_params: FontRenderingParams,
     ) -> Result<Self> {
-        let devices = Devices::new(0).context("Creating the Direct3D 12 device")?;
-        Self::new(devices, size, font_params)
+        let shared = Shared::new(Devices::new).context("Creating the Direct3D 12 device")?;
+        Self::new(shared, Output::Texture, size, font_params)
     }
 
-    fn new(
-        devices: Devices,
+    /// Creates a renderer drawing into `output` at `size` on `shared`'s devices.
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        output: Output,
         size: Size<DevicePixels>,
         font_rendering_params: FontRenderingParams,
     ) -> Result<Self> {
@@ -122,23 +169,237 @@ impl D3D12Renderer {
         let (width, height) = dimension(size.width.0)
             .zip(dimension(size.height.0))
             .with_context(|| format!("a target of {} × {} pixels", size.width.0, size.height.0))?;
-        let frames = Frames::new(&devices).context("Creating the frames")?;
+        let devices = shared.devices()?;
         let atlas = Arc::new(D3D12Atlas::new(&devices));
-        let pipelines = Pipelines::new(&devices.device).context("Creating the pipelines")?;
-        let target = Target::new(&devices, width, height).context("Creating the target")?;
+        let gpu = Gpu::new(devices, output, width, height)?;
         Ok(Self {
-            frames,
+            gpu: Some(gpu),
             atlas,
-            pipelines,
-            sprite_heaps: Default::default(),
-            frame_textures: Vec::new(),
-            target,
-            readback: None,
+            shared,
+            output,
             font_rendering_params,
             width,
             height,
-            devices,
+            skip_draws: false,
         })
+    }
+
+    fn gpu(&self) -> Result<&Gpu> {
+        self.gpu
+            .as_ref()
+            .context("the renderer's device was lost and is not yet replaced")
+    }
+
+    /// Makes the renderer's device objects again after a device loss, on the session's
+    /// devices, which this makes if no renderer has yet. Fails, to be retried, while
+    /// anything still holds the lost device.
+    fn ensure_gpu(&mut self) -> Result<&mut Gpu> {
+        if self.gpu.is_none() {
+            let devices = self.shared.devices()?;
+            let gpu = Gpu::new(devices, self.output, self.width.max(1), self.height.max(1))?;
+            self.atlas.attach(&gpu.devices);
+            log::info!(
+                "Direct3D 12 renderer rebuilt on device generation {}",
+                gpu.devices.generation
+            );
+            self.gpu = Some(gpu);
+        }
+        self.gpu.as_mut().context("the renderer's device objects")
+    }
+
+    /// Renders and presents a scene, unless drawing is paused after device recovery
+    /// (until [`mark_drawable`](Self::mark_drawable)) or the window is 0 × 0.
+    pub fn draw(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        if self.skip_draws {
+            // The new device's objects are made as soon as nothing holds the lost one.
+            if let Err(error) = self.ensure_gpu() {
+                log::debug!("Direct3D 12 renderer not yet rebuilt: {error:#}");
+            }
+            return Ok(());
+        }
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        let font_rendering_params = self.font_rendering_params;
+        let atlas = self.atlas.clone();
+        let gpu = self.ensure_gpu()?;
+        gpu.render(
+            &atlas,
+            font_rendering_params,
+            scene,
+            background_appearance,
+            false,
+        )?;
+        gpu.target.present()
+    }
+
+    /// Resumes drawing after the scene has been rebuilt with the recovered device. After a
+    /// device loss it first makes the new device's objects; while it can't (something
+    /// still holds the lost device), drawing stays paused and the next call tries again.
+    pub fn mark_drawable(&mut self) {
+        match self.ensure_gpu() {
+            Ok(_) => self.skip_draws = false,
+            Err(error) => {
+                log::debug!("Direct3D 12 renderer not yet rebuilt, drawing paused: {error:#}")
+            }
+        }
+    }
+
+    /// Resizes the target, requesting device recovery if the resize fails. A size of 0
+    /// in either dimension keeps the target and draws nothing until the next resize.
+    pub fn resize(&mut self, new_size: Size<DevicePixels>) {
+        if let Err(error) = self.try_resize(new_size) {
+            log::error!("Failed to resize renderer, invalidating devices: {error:#}");
+            // The device monitor must recreate the devices: the window lost its target.
+            self.shared.invalidate();
+        }
+    }
+
+    fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+        let dimension = |value: i32| u32::try_from(value).unwrap_or(0);
+        let (width, height) = (dimension(new_size.width.0), dimension(new_size.height.0));
+        self.width = width;
+        self.height = height;
+        // After a device loss the new target is made at this size.
+        let Some(gpu) = self.gpu.as_mut() else {
+            return Ok(());
+        };
+        if width == 0 || height == 0 || (gpu.target.width, gpu.target.height) == (width, height) {
+            return Ok(());
+        }
+        // Direct3D 12 doesn't track the buffers: every frame drawing into them must
+        // finish before they go.
+        gpu.frames.wait_idle()?;
+        gpu.readback = None;
+        gpu.target.resize(&gpu.devices, width, height)
+    }
+
+    /// Returns the specifications of the GPU used by this renderer.
+    pub fn gpu_specs(&self) -> Result<GpuSpecs> {
+        let devices = &self.gpu()?.devices;
+        let info = &devices.info;
+        let driver_name = match info.vendor_id {
+            0x10DE => "NVIDIA Corporation".to_string(),
+            0x1002 => "AMD Corporation".to_string(),
+            0x8086 => "Intel Corporation".to_string(),
+            0x1414 => "Microsoft Corporation".to_string(),
+            id => format!("Unknown Vendor (ID: {id:#X})"),
+        };
+        // SAFETY: plain COM call on a valid adapter; with `IDXGIDevice` it returns the
+        // user-mode driver's version.
+        let driver_info = unsafe { devices.adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .map(|version| {
+                format!(
+                    "{}.{}.{}.{}",
+                    version >> 48,
+                    (version >> 32) & 0xFFFF,
+                    (version >> 16) & 0xFFFF,
+                    version & 0xFFFF
+                )
+            })
+            .context("Failed to get gpu driver info")
+            .log_err()
+            .unwrap_or_else(|| "Unknown Driver".to_string());
+        Ok(GpuSpecs {
+            is_software_emulated: info.kind == AdapterKind::Software,
+            device_name: info.name.clone(),
+            driver_name,
+            driver_info,
+        })
+    }
+
+    /// Lets go of everything made on the device after a device loss, so the session can
+    /// replace it: a removed Direct3D 12 device can't be replaced on its adapter while
+    /// anything holds it. The new device's objects are made at the next
+    /// [`mark_drawable`](Self::mark_drawable) or [`draw`](Self::draw).
+    pub(crate) fn release_device(&mut self) {
+        self.notify_painters_of_device_loss();
+        if let Some(mut gpu) = self.gpu.take() {
+            // A removed device has completed every frame; a live one (devices invalidated
+            // after a failed resize) must finish them before their objects go.
+            if let Err(error) = gpu.frames.wait_idle() {
+                log::warn!("Waiting for the lost device's frames: {error:#}");
+            }
+            // The window's swap chain and composition target go with it, before new ones
+            // are made for the window.
+            drop(gpu);
+        }
+        self.atlas.release();
+        self.skip_draws = true;
+    }
+
+    /// Tells the custom painters this renderer keeps that the device is lost, so they let
+    /// go of what they made on it.
+    fn notify_painters_of_device_loss(&self) {}
+
+    /// The generation of the device the renderer draws on; `None` after a device loss
+    /// until it is replaced.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn device_generation(&self) -> Option<u64> {
+        Some(self.gpu.as_ref()?.devices.generation)
+    }
+
+    /// The device the renderer draws on.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn device(&self) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+        Some(&self.gpu.as_ref()?.devices.device)
+    }
+
+    /// Whether the window's swap chain is shown through DirectComposition; `None` for a
+    /// headless renderer.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn uses_composition(&self) -> Option<bool> {
+        match &self.gpu.as_ref()?.target.color {
+            Color::SwapChain(swap_chain) => Some(swap_chain.uses_composition()),
+            Color::Texture { .. } => None,
+        }
+    }
+
+    /// The window swap chain's size; `None` for a headless renderer.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn swap_chain_size(&self) -> Option<(u32, u32)> {
+        match &self.gpu.as_ref()?.target.color {
+            Color::SwapChain(swap_chain) => Some(swap_chain.size()),
+            Color::Texture { .. } => None,
+        }
+    }
+
+    /// The frame fence's completed value and the last value signalled on it.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn fence_values(&self) -> (u64, u64) {
+        self.gpu
+            .as_ref()
+            .map_or((0, 0), |gpu| gpu.frames.fence_values())
+    }
+
+    /// How many times the window's swap chain has presented.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn present_count(&self) -> Result<u32> {
+        match &self.gpu()?.target.color {
+            Color::SwapChain(swap_chain) => swap_chain.present_count(),
+            Color::Texture { .. } => anyhow::bail!("a headless renderer presents nothing"),
+        }
+    }
+
+    /// The capacity of `slot`'s sprite heap, 0 before its first frame.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn sprite_heap_capacity(&self, slot: FrameSlot) -> u32 {
+        self.gpu
+            .as_ref()
+            .and_then(|gpu| gpu.sprite_heaps[slot.0].as_ref())
+            .map_or(0, |heap| heap.capacity)
+    }
+
+    /// How many pages `slot`'s upload area holds.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn upload_page_count(&self, slot: FrameSlot) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, |gpu| gpu.frames.upload_page_count(slot))
     }
 
     /// Returns the atlas used to store sprites for this renderer.
@@ -154,52 +415,101 @@ impl D3D12Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<image::RgbaImage> {
-        if self.readback.is_none() {
-            self.readback = Some(Readback::new(&self.devices, self.target.color.resource())?);
+        // A pending device-lost recovery leaves the scene referring to the old atlas's
+        // tiles.
+        ensure!(
+            !self.skip_draws,
+            "render_to_image unavailable while recovering from a lost device"
+        );
+        ensure!(
+            self.width > 0 && self.height > 0,
+            "render_to_image of a {} × {} target",
+            self.width,
+            self.height
+        );
+        let font_rendering_params = self.font_rendering_params;
+        let atlas = self.atlas.clone();
+        let gpu = self.ensure_gpu()?;
+        if gpu.readback.is_none() {
+            let (color, _) = gpu.target.color()?;
+            gpu.readback = Some(Readback::new(&gpu.devices, color)?);
         }
-        self.render(scene, background_appearance, true)?;
-        self.frames.wait_idle()?;
+        gpu.render(
+            &atlas,
+            font_rendering_params,
+            scene,
+            background_appearance,
+            true,
+        )?;
+        gpu.frames.wait_idle()?;
         // A removed device completes every fence without running the frame, which would
         // leave the readback buffer as it was.
         // SAFETY: plain COM call on a valid device.
-        unsafe { self.devices.device.GetDeviceRemovedReason() }
+        unsafe { gpu.devices.device.GetDeviceRemovedReason() }
             .context("The Direct3D 12 device was removed")?;
-        let readback = self.readback.as_ref().context("the readback buffer")?;
-        let mut pixels = readback.read(self.width, self.height)?;
+        let readback = gpu.readback.as_ref().context("the readback buffer")?;
+        let (width, height) = (gpu.target.width, gpu.target.height);
+        let mut pixels = readback.read(width, height)?;
         // The target is BGRA; `RgbaImage` is RGBA.
         for pixel in pixels.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
-        image::RgbaImage::from_raw(self.width, self.height, pixels)
-            .context("Building an image of the target")
+        image::RgbaImage::from_raw(width, height, pixels).context("Building an image of the target")
     }
 
     /// The name of the adapter the renderer draws on, as DXGI gives it.
     #[cfg(feature = "test-support")]
     pub fn adapter_name(&self) -> String {
-        self.devices.info.name.clone()
+        self.gpu
+            .as_ref()
+            .map_or_else(String::new, |gpu| gpu.devices.info.name.clone())
     }
 
     /// The errors the Direct3D 12 debug layer has recorded on the device. Empty when the
-    /// debug layer is absent (Graphics Tools not installed) or in release builds.
+    /// debug layer is absent (Graphics Tools not installed), in release builds, or after a
+    /// device loss until the device is replaced.
     #[cfg(feature = "test-support")]
     pub fn debug_layer_errors(&self) -> Vec<String> {
-        self.devices.debug_layer_errors()
+        self.gpu
+            .as_ref()
+            .map_or_else(Vec::new, |gpu| gpu.devices.debug_layer_errors())
+    }
+}
+
+impl Gpu {
+    /// Makes the frames, pipelines and target on `devices`.
+    fn new(devices: Devices, output: Output, width: u32, height: u32) -> Result<Self> {
+        let frames = Frames::new(&devices).context("Creating the frames")?;
+        let pipelines = Pipelines::new(&devices.device).context("Creating the pipelines")?;
+        let target = Target::new(&devices, output, width, height).context("Creating the target")?;
+        Ok(Self {
+            frames,
+            pipelines,
+            sprite_heaps: Default::default(),
+            frame_textures: Vec::new(),
+            target,
+            readback: None,
+            devices,
+        })
     }
 
-    /// Records and submits one frame drawing `scene`, followed, when `read_back` and a
-    /// readback buffer exists, by a copy of the target into it.
-    ///
-    /// The frame is submitted even when recording fails part way, so the atlas uploads
-    /// it recorded run; the recording error is returned first.
     fn render(
         &mut self,
+        atlas: &D3D12Atlas,
+        font_rendering_params: FontRenderingParams,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
         read_back: bool,
     ) -> Result<()> {
         let slot = self.frames.begin()?;
-        let recorded = self.record(slot, scene, background_appearance, read_back);
+        let recorded = self.record(
+            atlas,
+            font_rendering_params,
+            slot,
+            scene,
+            background_appearance,
+            read_back,
+        );
         let textures = std::mem::take(&mut self.frame_textures);
         if !textures.is_empty() {
             self.frames.defer_release(Box::new(textures));
@@ -212,12 +522,14 @@ impl D3D12Renderer {
 
     fn record(
         &mut self,
+        atlas: &D3D12Atlas,
+        font_rendering_params: FontRenderingParams,
         slot: FrameSlot,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
         read_back: bool,
     ) -> Result<()> {
-        self.atlas
+        atlas
             .flush(&mut self.frames)
             .context("Uploading atlas tiles")?;
         self.prepare_sprite_heap(slot, sprite_batch_count(scene))?;
@@ -226,6 +538,9 @@ impl D3D12Renderer {
             Instances::upload(area, scene)?
         };
         let list = self.frames.command_list().clone();
+        let target = &self.target;
+        let (color, rtv) = target.color()?;
+        let (width, height) = (target.width, target.height);
         let heap = self.sprite_heaps[slot.0]
             .as_mut()
             .context("the frame's sprite heap")?;
@@ -235,10 +550,10 @@ impl D3D12Renderer {
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
             is_bgr,
-        } = self.font_rendering_params;
+        } = font_rendering_params;
         let globals = GlobalParams {
             gamma_ratios,
-            viewport_size: [self.width as f32, self.height as f32],
+            viewport_size: [width as f32, height as f32],
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
             is_bgr: is_bgr.into(),
@@ -252,13 +567,23 @@ impl D3D12Renderer {
         let scissor = RECT {
             left: 0,
             top: 0,
-            right: i32::try_from(self.width)?,
-            bottom: i32::try_from(self.height)?,
+            right: i32::try_from(width)?,
+            bottom: i32::try_from(height)?,
         };
-        // SAFETY: the list is recording; the root signature, heap, globals and target
-        // descriptors are valid for the calls, and the heap is kept by its slot until the
-        // frame's fence.
+        let presentable = target.is_swap_chain();
+        // SAFETY: the list is recording; the root signature, heap, globals, target and its
+        // descriptors are valid for the calls, the heap is kept by its slot until the
+        // frame's fence, and the swap chain's buffer is kept by the swap chain, which
+        // outlives every frame drawing into it (resize and recovery wait for them).
         unsafe {
+            if presentable {
+                list.ResourceBarrier(&[transition(
+                    color,
+                    0,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+            }
             list.SetGraphicsRootSignature(&self.pipelines.root_signature);
             list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
             list.SetGraphicsRoot32BitConstants(
@@ -268,9 +593,9 @@ impl D3D12Renderer {
                 0,
             );
             list.RSSetScissorRects(&[scissor]);
-            list.OMSetRenderTargets(1, Some(&self.target.rtv), false, Some(&self.target.dsv));
-            list.ClearRenderTargetView(self.target.rtv, &clear_color, None);
-            list.ClearDepthStencilView(self.target.dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, Some(&target.dsv));
+            list.ClearRenderTargetView(rtv, &clear_color, None);
+            list.ClearDepthStencilView(target.dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             if instances.path_tiles != 0 {
                 list.SetGraphicsRootShaderResourceView(ROOT_PATH_CURVES, instances.path_curves);
@@ -281,18 +606,31 @@ impl D3D12Renderer {
             list: &list,
             device: &self.devices.device,
             pipelines: &self.pipelines,
-            atlas: &self.atlas,
+            atlas,
             heap,
             textures: &mut self.frame_textures,
-            width: self.width as f32,
-            height: self.height as f32,
+            width: width as f32,
+            height: height as f32,
         };
-        recorder.draw_scene(scene, &instances, depth_scale)?;
+        // The barriers below are recorded even when drawing fails: the frame is submitted
+        // all the same, and its buffer must end in `PRESENT`.
+        let drawn = recorder.draw_scene(scene, &instances, depth_scale);
 
         if read_back && let Some(readback) = &self.readback {
-            readback.record_copy(&list, self.target.color.resource());
+            readback.record_copy(&list, color);
         }
-        Ok(())
+        if presentable {
+            // SAFETY: as above.
+            unsafe {
+                list.ResourceBarrier(&[transition(
+                    color,
+                    0,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
+        }
+        drawn
     }
 
     /// Gives `slot` a sprite heap of [`sprite_heap_capacity`] descriptors for `needed`
@@ -312,14 +650,6 @@ impl D3D12Renderer {
             heap.used = 0;
         }
         Ok(())
-    }
-
-    /// The capacity of `slot`'s sprite heap, 0 before its first frame.
-    #[cfg(test)]
-    pub(crate) fn sprite_heap_capacity(&self, slot: FrameSlot) -> u32 {
-        self.sprite_heaps[slot.0]
-            .as_ref()
-            .map_or(0, |heap| heap.capacity)
     }
 }
 
@@ -679,7 +1009,7 @@ impl SpriteHeap {
     }
 }
 
-fn descriptor_heap(
+pub(crate) fn descriptor_heap(
     device: &ID3D12Device,
     kind: D3D12_DESCRIPTOR_HEAP_TYPE,
     count: u32,
@@ -746,86 +1076,178 @@ fn create_resource(
     )
 }
 
-/// The color target and depth buffer a frame draws into. Between frames the color target
-/// is in `RENDER_TARGET` and the depth buffer in `DEPTH_WRITE`.
+/// The color target and depth buffer a frame draws into. Between frames a texture target
+/// is in `RENDER_TARGET`, a swap chain's buffers in `PRESENT`, and the depth buffer in
+/// `DEPTH_WRITE`.
 struct Target {
-    color: GpuResource,
+    color: Color,
     _depth: GpuResource,
-    _rtv_heap: ID3D12DescriptorHeap,
     _dsv_heap: ID3D12DescriptorHeap,
-    rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
     dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    width: u32,
+    height: u32,
+}
+
+/// What a [`Target`] draws colour into.
+enum Color {
+    /// The renderer's own texture.
+    Texture {
+        texture: GpuResource,
+        _rtv_heap: ID3D12DescriptorHeap,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    },
+    /// A window's swap chain.
+    SwapChain(SwapChain),
 }
 
 impl Target {
-    fn new(devices: &Devices, width: u32, height: u32) -> Result<Self> {
-        let device = &devices.device;
-        let color = create_resource(
-            devices,
-            "render target",
-            MemoryLocation::GpuOnly,
-            ResourceCategory::RtvDsvTexture,
-            &texture_desc(
-                width,
-                height,
-                RENDER_TARGET_FORMAT,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ),
-            None,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-        )?;
-        let depth_clear = D3D12_CLEAR_VALUE {
-            Format: DEPTH_FORMAT,
-            Anonymous: D3D12_CLEAR_VALUE_0 {
-                DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
-                    Depth: 0.0,
-                    Stencil: 0,
-                },
-            },
+    fn new(devices: &Devices, output: Output, width: u32, height: u32) -> Result<Self> {
+        let color = match output {
+            Output::Texture => color_texture(devices, width, height)?,
+            Output::Window {
+                window,
+                composition,
+            } => Color::SwapChain(SwapChain::new(devices, window, width, height, composition)?),
         };
-        let depth = create_resource(
-            devices,
-            "depth buffer",
-            MemoryLocation::GpuOnly,
-            ResourceCategory::RtvDsvTexture,
-            &texture_desc(
-                width,
-                height,
-                DEPTH_FORMAT,
-                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-            ),
-            Some(&depth_clear),
-            D3D12_RESOURCE_STATE_DEPTH_WRITE,
-        )?;
-        let rtv_heap = descriptor_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false)?;
-        let dsv_heap = descriptor_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)?;
-        // SAFETY: plain COM calls; each view is written to its own one-descriptor heap.
-        let (rtv, dsv) = unsafe {
-            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
-            let dsv = dsv_heap.GetCPUDescriptorHandleForHeapStart();
-            device.CreateRenderTargetView(color.resource(), None, rtv);
-            device.CreateDepthStencilView(depth.resource(), None, dsv);
-            (rtv, dsv)
-        };
+        let (depth, dsv_heap, dsv) = depth_buffer(devices, width, height)?;
         Ok(Self {
             color,
             _depth: depth,
-            _rtv_heap: rtv_heap,
             _dsv_heap: dsv_heap,
-            rtv,
             dsv,
+            width,
+            height,
         })
     }
+
+    /// The colour resource to draw this frame into, and its render target view.
+    fn color(&self) -> Result<(&ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+        match &self.color {
+            Color::Texture { texture, rtv, .. } => Ok((texture.resource(), *rtv)),
+            Color::SwapChain(swap_chain) => swap_chain.current(),
+        }
+    }
+
+    fn is_swap_chain(&self) -> bool {
+        matches!(self.color, Color::SwapChain(_))
+    }
+
+    /// Presents a swap chain's frame; nothing for a texture.
+    fn present(&self) -> Result<()> {
+        match &self.color {
+            Color::Texture { .. } => Ok(()),
+            Color::SwapChain(swap_chain) => swap_chain.present(),
+        }
+    }
+
+    /// Resizes the colour target and depth buffer to `width` × `height`. The GPU must
+    /// have finished every frame that used them.
+    fn resize(&mut self, devices: &Devices, width: u32, height: u32) -> Result<()> {
+        match &mut self.color {
+            Color::Texture { .. } => self.color = color_texture(devices, width, height)?,
+            Color::SwapChain(swap_chain) => swap_chain.resize(&devices.device, width, height)?,
+        }
+        let (depth, dsv_heap, dsv) = depth_buffer(devices, width, height)?;
+        self._depth = depth;
+        self._dsv_heap = dsv_heap;
+        self.dsv = dsv;
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+}
+
+fn color_texture(devices: &Devices, width: u32, height: u32) -> Result<Color> {
+    let texture = create_resource(
+        devices,
+        "render target",
+        MemoryLocation::GpuOnly,
+        ResourceCategory::RtvDsvTexture,
+        &texture_desc(
+            width,
+            height,
+            RENDER_TARGET_FORMAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        None,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    )?;
+    let rtv_heap = descriptor_heap(&devices.device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false)?;
+    // SAFETY: plain COM calls; the view is written to its own one-descriptor heap.
+    let rtv = unsafe {
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        devices
+            .device
+            .CreateRenderTargetView(texture.resource(), None, rtv);
+        rtv
+    };
+    Ok(Color::Texture {
+        texture,
+        _rtv_heap: rtv_heap,
+        rtv,
+    })
+}
+
+fn depth_buffer(
+    devices: &Devices,
+    width: u32,
+    height: u32,
+) -> Result<(
+    GpuResource,
+    ID3D12DescriptorHeap,
+    D3D12_CPU_DESCRIPTOR_HANDLE,
+)> {
+    let depth_clear = D3D12_CLEAR_VALUE {
+        Format: DEPTH_FORMAT,
+        Anonymous: D3D12_CLEAR_VALUE_0 {
+            DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                Depth: 0.0,
+                Stencil: 0,
+            },
+        },
+    };
+    let depth = create_resource(
+        devices,
+        "depth buffer",
+        MemoryLocation::GpuOnly,
+        ResourceCategory::RtvDsvTexture,
+        &texture_desc(
+            width,
+            height,
+            DEPTH_FORMAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        ),
+        Some(&depth_clear),
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    )?;
+    let dsv_heap = descriptor_heap(&devices.device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false)?;
+    // SAFETY: plain COM calls; the view is written to its own one-descriptor heap.
+    let dsv = unsafe {
+        let dsv = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+        devices
+            .device
+            .CreateDepthStencilView(depth.resource(), None, dsv);
+        dsv
+    };
+    Ok((depth, dsv_heap, dsv))
 }
 
 /// A CPU-readable buffer for a copy of the color target, in the GPU's row layout.
 struct Readback {
     buffer: GpuResource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "only render_to_image reads back")
+    )]
     size: u64,
 }
 
 impl Readback {
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "only render_to_image reads back")
+    )]
     fn new(devices: &Devices, color: &ID3D12Resource) -> Result<Self> {
         // SAFETY: plain COM call on a valid resource.
         let desc = unsafe { color.GetDesc() };
@@ -905,6 +1327,10 @@ impl Readback {
 
     /// The copied pixels, `width` × `height` of 4 bytes, rows tightly packed. Only once
     /// the frame that copied has finished.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "only render_to_image reads back")
+    )]
     fn read(&self, width: u32, height: u32) -> Result<Vec<u8>> {
         let row_bytes = width as usize * 4;
         let pitch = self.footprint.Footprint.RowPitch as usize;
@@ -1090,19 +1516,10 @@ mod tests {
             }
         }
 
-        /// Keeps these tests' renderers to one at a time, from creation to drop: WARP
-        /// crashes when threads draw with different shaders at once (see
-        /// `D3D12Renderer` and `tests/warp_threads.rs`).
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-            ONE_AT_A_TIME
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }
+        use crate::one_renderer_at_a_time as one_at_a_time;
 
         fn renderer() -> D3D12Renderer {
-            let devices = Devices::new_warp(0).unwrap();
+            let shared = Shared::new(Devices::new_warp).unwrap();
             let params = FontRenderingParams {
                 gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
                 grayscale_enhanced_contrast: 1.0,
@@ -1113,7 +1530,7 @@ mod tests {
                 width: DevicePixels(256),
                 height: DevicePixels(192),
             };
-            D3D12Renderer::new(devices, size, params).unwrap()
+            D3D12Renderer::new(shared, Output::Texture, size, params).unwrap()
         }
 
         /// `layers` layers of monochrome sprites over 200 cells, each over a one-pixel
@@ -1200,7 +1617,7 @@ mod tests {
             // Slot 0's first heap, made for this frame: exactly its 100 batches.
             assert_eq!(renderer.sprite_heap_capacity(FrameSlot(0)), 100);
             assert!(
-                renderer.frames.upload_page_count(FrameSlot(0)) > 1,
+                renderer.upload_page_count(FrameSlot(0)) > 1,
                 "the upload area did not grow"
             );
 
@@ -1217,7 +1634,7 @@ mod tests {
                 renderer.sprite_heap_capacity(FrameSlot(0)),
                 INITIAL_SPRITE_DESCRIPTORS
             );
-            assert_eq!(renderer.frames.upload_page_count(FrameSlot(0)), 1);
+            assert_eq!(renderer.upload_page_count(FrameSlot(0)), 1);
             assert_eq!(renderer.debug_layer_errors(), Vec::<String>::new());
         }
 

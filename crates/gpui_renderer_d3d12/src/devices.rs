@@ -90,34 +90,21 @@ fn adapter_kind(flags: u32, vendor_id: u32, device_id: u32, uma: bool) -> Adapte
     }
 }
 
-/// The device a renderer draws with.
+/// The device a renderer draws with. A clone shares the device, queue and allocator: the
+/// renderers of a session share one.
+#[derive(Clone)]
 pub(crate) struct Devices {
     /// The adapter the device runs on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "GPU specs come with the window renderer")
-    )]
     pub adapter: IDXGIAdapter1,
     /// The Direct3D 12 device, at feature level 11_0 or above.
     pub device: ID3D12Device,
     /// The device's one direct queue.
     pub queue: ID3D12CommandQueue,
     /// The adapter's description.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "GPU specs come with the window renderer")
-    )]
     pub info: AdapterInfo,
     /// The allocator for the device's resources.
     pub allocator: Arc<Mutex<Allocator>>,
     /// Which device this is: a new one after device loss has a higher generation.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "device generations come with recovery and custom paint"
-        )
-    )]
     pub generation: u64,
 }
 
@@ -270,32 +257,6 @@ fn allocation_sizes() -> AllocationSizes {
     AllocationSizes::new(16 * MIB, 16 * MIB)
         .with_max_device_memblock_size(256 * MIB)
         .with_max_host_memblock_size(64 * MIB)
-}
-
-/// Runs `f` until it succeeds, at most five times, with a short pause between tries:
-/// a device lost may take a moment to come back.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "device-loss recovery comes with the window renderer"
-    )
-)]
-pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut attempt = 0;
-    loop {
-        match f() {
-            Ok(value) => return Ok(value),
-            Err(error) if attempt == 4 => {
-                return Err(error)
-                    .context("Failed to recover from lost DirectX device after multiple attempts");
-            }
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100 + attempt * 10));
-            }
-        }
-    }
 }
 
 /// Enables the Direct3D 12 debug layer, once per process, in debug builds where it is
@@ -487,29 +448,6 @@ mod tests {
             levels.MaxSupportedFeatureLevel.0
         );
         assert_eq!(devices.debug_layer_errors(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn recovery_retries_until_success_and_gives_up_after_five_tries() {
-        let mut calls = 0;
-        let value = try_to_recover_from_device_lost(|| {
-            calls += 1;
-            if calls < 3 {
-                Err(anyhow!("lost"))
-            } else {
-                Ok(calls)
-            }
-        })
-        .unwrap();
-        assert_eq!((value, calls), (3, 3));
-
-        let mut calls = 0;
-        let result: Result<()> = try_to_recover_from_device_lost(|| {
-            calls += 1;
-            Err(anyhow!("lost"))
-        });
-        assert!(result.is_err());
-        assert_eq!(calls, 5);
     }
 
     #[test]

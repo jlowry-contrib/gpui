@@ -1,5 +1,8 @@
 //! The Direct3D 12 renderer draws what the Direct3D 11 renderer draws: every scene below is
-//! rendered by both, at 256 × 192, and compared channel by channel.
+//! rendered by both, at 256 × 192, and compared channel by channel. Direct3D 11 renders
+//! each scene up to three times, each in a child process running that scene's test alone,
+//! and Direct3D 12 must agree with one of those images: on the VM's SVGA adapter
+//! Direct3D 11 draws one of two images, chosen once per process.
 //!
 //! A pixel agrees when no channel differs by more than 2/255. At least 99.9 % of the pixels
 //! must agree and none may differ by more than 8/255, which leaves room for two devices
@@ -212,15 +215,48 @@ fn image_hash(image: &RgbaImage) -> u64 {
     hasher.finish()
 }
 
-/// Renders the scene `build` makes through both renderers and asserts that they agree.
+/// How many Direct3D 11 references are rendered, each in its own process, before the
+/// scene counts as disagreeing.
+///
+/// In the Windows 11 VM, Direct3D 11 on VMware's SVGA adapter draws one of two images of
+/// some scenes, the same one for every renderer of a process (the first test process
+/// after the VM boots draws the other one), while Direct3D 12 on WARP draws the same image
+/// every time; Direct3D 12 must match one of the references.
+const D3D11_REFERENCES: usize = 3;
+
+/// Set in a child process to the PNG file the child writes its Direct3D 11 reference to,
+/// and nothing else: the reference-only run of one scene's test.
+const REFERENCE_ENV: &str = "GPUI_D3D12_COMPARE_D3D11_REFERENCE";
+
+/// A Direct3D 11 rendering of a scene, from a child process, with that child's log and
+/// how Direct3D 12's image differs from it.
+struct Reference {
+    image: RgbaImage,
+    log: Vec<String>,
+    comparison: Comparison,
+}
+
+/// Renders the scene `build` makes through Direct3D 12 and asserts that it agrees with
+/// one of up to [`D3D11_REFERENCES`] Direct3D 11 renderings of it, each made by a child
+/// process running only this scene's test, `<name>_match`.
+///
+/// In such a child ([`REFERENCE_ENV`] set) it renders only the Direct3D 11 reference and
+/// writes it to the file the variable names.
 fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result<Scene>) {
-    let mut d3d11 = D3D11Target::new().expect("a Direct3D 11 renderer");
-    let d3d11_scene = build(&d3d11.renderer().sprite_atlas()).expect("the Direct3D 11 scene");
-    let d3d11_image = d3d11
-        .renderer()
-        .render_to_image(&d3d11_scene, WindowBackgroundAppearance::Opaque)
-        .expect("Direct3D 11 renders");
-    let d3d11_adapters = D3D11Log::adapters();
+    if let Some(path) = std::env::var_os(REFERENCE_ENV) {
+        let mut d3d11 = D3D11Target::new().expect("a Direct3D 11 renderer");
+        let scene = build(&d3d11.renderer().sprite_atlas()).expect("the Direct3D 11 scene");
+        let image = d3d11
+            .renderer()
+            .render_to_image(&scene, WindowBackgroundAppearance::Opaque)
+            .expect("Direct3D 11 renders");
+        eprintln!("Direct3D 11 log {:?}", D3D11Log::adapters());
+        image
+            .save(&path)
+            .expect("the Direct3D 11 reference is written");
+        return;
+    }
+
     let (d3d12_image, debug_layer_errors, d3d12_adapter) = {
         let _one = one_d3d12_renderer();
         let mut d3d12 = D3D12Renderer::new_headless(size(), d3d12_font_params())
@@ -231,30 +267,68 @@ fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result
             .expect("Direct3D 12 renders");
         (image, d3d12.debug_layer_errors(), d3d12.adapter_name())
     };
+    eprintln!(
+        "{name:<28} Direct3D 12 on {d3d12_adapter:?}, image {:016x}",
+        image_hash(&d3d12_image)
+    );
 
-    let comparison = compare(&d3d12_image, &d3d11_image);
-    eprintln!("{name:<28} {comparison}");
-    let adapters = format!(
-        "Direct3D 12 on {d3d12_adapter:?}, image {:016x}; Direct3D 11 log {d3d11_adapters:?}, image {:016x}",
-        image_hash(&d3d12_image),
-        image_hash(&d3d11_image)
-    );
-    eprintln!("{name:<28} {adapters}");
-    // Two blank images would agree too.
-    let colours: std::collections::HashSet<[u8; 4]> =
-        d3d11_image.pixels().map(|pixel| pixel.0).collect();
-    assert!(
-        colours.len() >= 8,
-        "scene {name} drew almost nothing: {} colours",
-        colours.len()
-    );
-    if !comparison.agrees() {
-        let directory = write_failure(name, &d3d12_image, &d3d11_image)
+    let mut references: Vec<Reference> = Vec::new();
+    for attempt in 1..=D3D11_REFERENCES {
+        let reference = d3d11_reference(name, attempt, &d3d12_image);
+        eprintln!(
+            "{name:<28} Direct3D 11 reference {attempt} (own process), image {:016x}: {}",
+            image_hash(&reference.image),
+            reference.comparison
+        );
+        if attempt == 1 {
+            // Two blank images would agree too.
+            let colours: std::collections::HashSet<[u8; 4]> =
+                reference.image.pixels().map(|pixel| pixel.0).collect();
+            assert!(
+                colours.len() >= 8,
+                "scene {name} drew almost nothing: {} colours",
+                colours.len()
+            );
+        }
+        let agrees = reference.comparison.agrees();
+        references.push(reference);
+        if agrees {
+            eprintln!("{name:<28} matched Direct3D 11 reference {attempt} of {D3D11_REFERENCES}");
+            break;
+        }
+    }
+
+    let matched = references
+        .last()
+        .is_some_and(|reference| reference.comparison.agrees());
+    if !matched {
+        let closest = references
+            .iter()
+            .min_by_key(|reference| (reference.comparison.outliers, reference.comparison.max))
+            .expect("at least one reference");
+        let directory = write_failure(name, &d3d12_image, &closest.image)
             .expect("the failure images are written");
+        let tried = references
+            .iter()
+            .enumerate()
+            .map(|(index, reference)| {
+                format!(
+                    "  reference {}: image {:016x}, {}; {:?}",
+                    index + 1,
+                    image_hash(&reference.image),
+                    reference.comparison,
+                    reference.log
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         panic!(
-            "scene {name}: the renderers disagree: {comparison}; images in {}\n{adapters}\n{}",
+            "scene {name}: Direct3D 12 (on {d3d12_adapter:?}, image {:016x}) agrees with none \
+             of {} Direct3D 11 references; images of the closest in {}\n{tried}\n{}",
+            image_hash(&d3d12_image),
+            references.len(),
             directory.display(),
-            worst_pixels(&d3d12_image, &d3d11_image)
+            worst_pixels(&d3d12_image, &closest.image)
         );
     }
     assert_eq!(
@@ -262,6 +336,50 @@ fn assert_agree(name: &str, build: fn(&Arc<dyn PlatformAtlas>) -> anyhow::Result
         Vec::<String>::new(),
         "scene {name}: Direct3D 12 debug layer errors"
     );
+}
+
+/// Runs this test binary again for the test `<name>_match` alone, as a reference-only
+/// child ([`REFERENCE_ENV`]), and reads the Direct3D 11 image it writes.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test waits for its own child process; blocking the test thread is the point"
+)]
+fn d3d11_reference(name: &str, attempt: usize, d3d12_image: &RgbaImage) -> Reference {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("compare-references");
+    std::fs::create_dir_all(&directory).expect("the references' directory");
+    let path = directory.join(format!("{name}-{}-{attempt}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            format!("{name}_match").as_str(),
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(REFERENCE_ENV, &path)
+        .output()
+        .expect("the reference process runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the Direct3D 11 reference process for {name} failed ({}):\n{}\n{stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let image = image::open(&path)
+        .unwrap_or_else(|error| panic!("reading the Direct3D 11 reference {path:?}: {error}"))
+        .to_rgba8();
+    let _ = std::fs::remove_file(&path);
+    let log = stderr
+        .lines()
+        .filter(|line| line.contains("Direct3D 11 log"))
+        .map(str::to_owned)
+        .collect();
+    Reference {
+        comparison: compare(d3d12_image, &image),
+        image,
+        log,
+    }
 }
 
 /// How far apart two images are.

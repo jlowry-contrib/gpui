@@ -178,7 +178,8 @@ impl AtlasGpuTexture {
 }
 
 struct AtlasTextures {
-    allocator: Arc<std::sync::Mutex<Allocator>>,
+    /// The device's allocator; `None` from a device loss until the new device comes.
+    allocator: Option<Arc<std::sync::Mutex<Allocator>>>,
     pending: Arc<Mutex<Pending>>,
     monochrome_textures: AtlasTextureList<AtlasTexture>,
     polychrome_textures: AtlasTextureList<AtlasTexture>,
@@ -200,7 +201,7 @@ impl D3D12Atlas {
     pub(crate) fn new(devices: &Devices) -> Self {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let state = AtlasState::new(AtlasTextures {
-            allocator: devices.allocator.clone(),
+            allocator: Some(devices.allocator.clone()),
             pending: pending.clone(),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
@@ -256,24 +257,26 @@ impl D3D12Atlas {
         result
     }
 
-    /// Empties the atlas for `devices`, the device that replaced a lost one. The old
-    /// textures and pending uploads are dropped at once: the lost device runs nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "device-loss recovery comes with the window renderer"
-        )
-    )]
-    pub(crate) fn handle_device_lost(&self, devices: &Devices) {
+    /// Empties the atlas after a device loss and lets go of the device's allocator: the
+    /// old textures and pending uploads are dropped at once (the lost device runs
+    /// nothing), so the atlas holds nothing of the old device. Inserts fail until
+    /// [`attach`](Self::attach) gives it the new device.
+    ///
+    /// Call it only once the GPU has finished every frame that used the atlas.
+    pub(crate) fn release(&self) {
         let mut state = self.state.lock();
         *self.pending.lock() = Pending::default();
         state.clear(|textures| {
-            textures.allocator = devices.allocator.clone();
+            textures.allocator = None;
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
         });
+    }
+
+    /// Makes new textures from `devices`' allocator, the device that replaced a lost one.
+    pub(crate) fn attach(&self, devices: &Devices) {
+        self.state.lock().backend.allocator = Some(devices.allocator.clone());
     }
 }
 
@@ -449,8 +452,12 @@ impl AtlasTextures {
             ..Default::default()
         };
         // Fails when the device is lost; the renderer recovers, emptying the atlas.
+        let allocator = self
+            .allocator
+            .as_ref()
+            .context("The atlas has no device: it was lost and is not yet replaced")?;
         let resource = GpuResource::new(
-            &self.allocator,
+            allocator,
             &ResourceCreateDesc {
                 name: "atlas texture",
                 memory_location: MemoryLocation::GpuOnly,
@@ -956,8 +963,7 @@ mod tests {
         assert_eq!(allocation_count(&old), 1);
         assert!(!atlas.take_glyphs_invalidated());
 
-        let new = Devices::new_warp(1).unwrap();
-        atlas.handle_device_lost(&new);
+        atlas.release();
         assert!(atlas.texture(tile.texture_id).is_none());
         assert_eq!(
             allocation_count(&old),
@@ -965,6 +971,18 @@ mod tests {
             "an old texture or upload outlived the loss"
         );
         assert!(atlas.take_glyphs_invalidated(), "glyphs not invalidated");
+        assert!(
+            atlas
+                .get_or_insert_with(make_image_key(2), &mut || Ok(Some((
+                    size(16, 16),
+                    std::borrow::Cow::Owned(pixels(size(16, 16), 3))
+                ))))
+                .is_err(),
+            "inserted with no device"
+        );
+
+        let new = Devices::new_warp(1).unwrap();
+        atlas.attach(&new);
 
         let mut frames = Frames::new(&new).unwrap();
         let tile_size = size(16, 16);
