@@ -79,6 +79,9 @@ pub struct VulkanRenderer {
     device_lost: Arc<AtomicBool>,
     failed_frame_count: u32,
     needs_redraw: bool,
+    /// Makes the next [`VulkanRenderer::recover`] fail where `Gpu::new` would, for tests.
+    #[cfg(test)]
+    fail_next_recovery: bool,
 }
 
 /// A renderer's objects on one device. The fields drop in order: the core (it waits for
@@ -201,6 +204,8 @@ impl VulkanRenderer {
             device_lost,
             failed_frame_count: 0,
             needs_redraw: false,
+            #[cfg(test)]
+            fail_next_recovery: false,
         };
         renderer.size = renderer.clamped(config.size);
         Ok(renderer)
@@ -376,6 +381,9 @@ impl VulkanRenderer {
     /// destroyed while a window still keeps it.
     pub fn destroy(&mut self) {
         self.gpu = None;
+        // Dropping the core released the atlas, unless a failed recovery left it attached
+        // with no core; with no core, no frame samples it.
+        self.atlas.release_textures();
         // A context this one replaced may have waited for this renderer alone.
         if let Ok(mut slot) = self.gpu_context.try_borrow_mut()
             && let Some(context) = slot.as_mut()
@@ -435,14 +443,35 @@ impl VulkanRenderer {
         }
 
         let mut slot = self.gpu_context.borrow_mut();
-        let context = slot.as_mut().context("the shared GPU context is gone")?;
-        let mut gpu = Gpu::new(
-            context,
-            Arc::clone(&self.atlas),
-            display,
-            surface,
-            self.transparent,
-        )?;
+        // From here an error leaves no core to release the atlas, which was moved to the
+        // new device above: release it, or it keeps that device's allocator (and any image
+        // gpui puts in it) until the next recovery.
+        let Some(context) = slot.as_mut() else {
+            self.atlas.release_textures();
+            bail!("the shared GPU context is gone");
+        };
+        #[cfg(test)]
+        let forced_failure = std::mem::take(&mut self.fail_next_recovery);
+        #[cfg(not(test))]
+        let forced_failure = false;
+        let built = if forced_failure {
+            Err(anyhow::anyhow!("a recovery failure the test asked for"))
+        } else {
+            Gpu::new(
+                context,
+                Arc::clone(&self.atlas),
+                display,
+                surface,
+                self.transparent,
+            )
+        };
+        let mut gpu = match built {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                self.atlas.release_textures();
+                return Err(error);
+            }
+        };
         gpu.core.set_subpixel_layout(self.is_bgr);
         self.max_texture_size = gpu.core.max_texture_size();
         self.device_lost = context.device_lost_flag();
@@ -453,6 +482,13 @@ impl VulkanRenderer {
         self.size = self.clamped(self.size);
         log::info!("GPU recovery complete");
         Ok(())
+    }
+
+    /// Makes the next [`VulkanRenderer::recover`] fail after moving the atlas, where
+    /// making the window's GPU objects can fail, for tests.
+    #[cfg(test)]
+    fn fail_next_recovery(&mut self) {
+        self.fail_next_recovery = true;
     }
 
     /// Marks the shared device lost, as `VK_ERROR_DEVICE_LOST` would, for tests.
@@ -1399,6 +1435,56 @@ mod tests {
 
         drop(first);
         drop(second);
+        finish(&gpu_context);
+        Ok(())
+    }
+
+    /// A recovery that fails after moving the atlas to the new device releases the atlas
+    /// again, rather than leaving it holding that device's allocator with no core to
+    /// release it; the next recovery attaches it and draws.
+    #[test]
+    fn a_failed_recovery_leaves_the_atlas_released() -> anyhow::Result<()> {
+        let Some((_one_at_a_time, mut window)) =
+            TestWindow::open("gpui_renderer_vulkan: failed recovery")?
+        else {
+            return Ok(());
+        };
+        let gpu_context: GpuContext = Rc::new(RefCell::new(None));
+        let mut renderer = VulkanRenderer::new(
+            Rc::clone(&gpu_context),
+            &window.handles(),
+            config(48, 48),
+            None,
+        )?;
+        let red = scene(gpui::red());
+        assert!(renderer.draw(&red));
+        window.dispatch()?;
+
+        renderer.simulate_device_loss();
+        renderer.fail_next_recovery();
+        assert!(
+            renderer.recover(&window.handles()).is_err(),
+            "the recovery fails as asked"
+        );
+        assert!(renderer.device_lost(), "a failed recovery leaves it lost");
+        assert!(
+            !renderer.atlas.is_attached(),
+            "the atlas holds no allocator after a failed recovery"
+        );
+
+        renderer.recover(&window.handles())?;
+        assert!(renderer.atlas.is_attached());
+        for _ in 0..3 {
+            assert!(renderer.draw(&red), "the recovered window draws");
+            window.dispatch()?;
+        }
+
+        renderer.destroy();
+        assert!(
+            !renderer.atlas.is_attached(),
+            "destroy leaves the atlas holding nothing of the device"
+        );
+        drop(renderer);
         finish(&gpu_context);
         Ok(())
     }

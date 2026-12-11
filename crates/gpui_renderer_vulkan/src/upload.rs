@@ -18,8 +18,20 @@ use crate::frame::Kept;
 pub(crate) const INITIAL_UPLOAD_CAPACITY: vk::DeviceSize = 1 << 20;
 
 /// The buffer offset of an image copy must be a multiple of the format's texel block size,
-/// which can't be read from a `vk::Image`. 32 bytes covers every uncompressed format.
-const IMAGE_COPY_OFFSET_ALIGNMENT: vk::DeviceSize = 32;
+/// which can't be read from a `vk::Image`. An uncompressed format's texel is 1, 2, 3, 4, 6,
+/// 8, 12, 16, 24 or 32 bytes; 96 is the least common multiple of them all.
+const IMAGE_COPY_OFFSET_ALIGNMENT: vk::DeviceSize = 96;
+
+/// The alignment of an image copy's staged data: a multiple both of every uncompressed
+/// texel size and of the area's own `alignment` (`optimalBufferCopyOffsetAlignment`, at
+/// least 4), which need not divide 96.
+fn image_copy_alignment(alignment: vk::DeviceSize) -> vk::DeviceSize {
+    fn gcd(a: vk::DeviceSize, b: vk::DeviceSize) -> vk::DeviceSize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let alignment = alignment.max(1);
+    alignment / gcd(alignment, IMAGE_COPY_OFFSET_ALIGNMENT) * IMAGE_COPY_OFFSET_ALIGNMENT
+}
 
 /// One frame slot's upload area. Drop it only once the GPU has finished every command
 /// buffer that copied from it.
@@ -186,7 +198,7 @@ impl UploadArea {
         );
         let (source, source_offset) = self.stage(
             &data[..length as usize],
-            self.alignment.max(IMAGE_COPY_OFFSET_ALIGNMENT),
+            image_copy_alignment(self.alignment),
         )?;
 
         // One region per row: a region's `bufferRowLength` counts texels, and the texel size
@@ -428,10 +440,20 @@ pub(crate) mod tests {
 
         /// A 2D `R8G8B8A8_UNORM` image, for copies in and out.
         pub(crate) fn image(context: &VulkanContext, width: u32, height: u32) -> Self {
+            Self::image_with_format(context, vk::Format::R8G8B8A8_UNORM, width, height)
+        }
+
+        /// A 2D image of `format`, for copies in and out.
+        pub(crate) fn image_with_format(
+            context: &VulkanContext,
+            format: vk::Format,
+            width: u32,
+            height: u32,
+        ) -> Self {
             let device = context.device().clone();
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(format)
                 .extent(vk::Extent3D {
                     width,
                     height,
@@ -572,7 +594,19 @@ pub(crate) mod tests {
         width: u32,
         height: u32,
     ) -> Vec<u8> {
-        let size = u64::from(width) * u64::from(height) * 4;
+        read_image_texels(context, slots, image, width, height, 4)
+    }
+
+    /// [`read_image`] for a format of `texel_size` bytes a texel.
+    fn read_image_texels(
+        context: &VulkanContext,
+        slots: &mut FrameSlots,
+        image: vk::Image,
+        width: u32,
+        height: u32,
+        texel_size: u64,
+    ) -> Vec<u8> {
+        let size = u64::from(width) * u64::from(height) * texel_size;
         let readback = TestMemory::buffer(
             context,
             size,
@@ -761,6 +795,78 @@ pub(crate) mod tests {
                     assert_eq!(pixels[at..at + 4], expected, "pixel ({x}, {y})");
                 }
             }
+        }
+        assert_no_validation_errors(context);
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_copy_offset_suits_every_uncompressed_texel_size() {
+        for alignment in [1, 4, 16, 64, 128, 256, 384] {
+            let aligned = image_copy_alignment(alignment);
+            assert_eq!(aligned % alignment, 0, "a multiple of {alignment}");
+            for texel_size in [1, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
+                assert_eq!(
+                    aligned % texel_size,
+                    0,
+                    "{aligned} (from {alignment}) is a multiple of {texel_size}-byte texels"
+                );
+            }
+            assert!(aligned <= alignment.max(1) * 96, "the least such multiple");
+        }
+    }
+
+    /// A 12-byte texel format, written after a 4-byte buffer write has left the area at an
+    /// offset that is a multiple of 32 but not of 12. Skipped where the device can't copy
+    /// to and sample the format with optimal tiling (NVIDIA can't).
+    #[test]
+    fn an_image_write_of_twelve_byte_texels_lands() -> anyhow::Result<()> {
+        const FORMAT: vk::Format = vk::Format::R32G32B32_SFLOAT;
+        let context = VulkanContext::new(None, false)?;
+        // SAFETY: the physical device belongs to the context's instance.
+        let features = unsafe {
+            context
+                .instance()
+                .get_physical_device_format_properties(context.physical_device(), FORMAT)
+        }
+        .optimal_tiling_features;
+        let needed = vk::FormatFeatureFlags::TRANSFER_DST
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        if !features.contains(needed) {
+            eprintln!("skipped: the device can't copy and sample {FORMAT:?} images");
+            return Ok(());
+        }
+        {
+            let mut slots = FrameSlots::new(&context)?;
+            let target = device_buffer(&context, 4);
+            let image = TestMemory::image_with_format(&context, FORMAT, 2, 2);
+            let texels: [f32; 12] = [
+                0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75,
+            ];
+            let data = bytemuck::cast_slice::<f32, u8>(&texels);
+            let frame = slots.begin()?;
+            let cmd = frame.command_buffer;
+            frame
+                .uploads
+                .write_buffer(cmd, target.vk_buffer(), 0, &[1, 2, 3, 4])?;
+            frame.uploads.write_image(
+                cmd,
+                image.vk_image(),
+                vk::ImageLayout::UNDEFINED,
+                color_layer(),
+                vk::Offset3D::default(),
+                vk::Extent3D {
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                },
+                24,
+                data,
+            )?;
+            slots.submit(&[], &[])?;
+            let read = read_image_texels(&context, &mut slots, image.vk_image(), 2, 2, 12);
+            assert!(read == data, "the 12-byte texels read back");
         }
         assert_no_validation_errors(context);
         Ok(())
