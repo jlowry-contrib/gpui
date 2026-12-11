@@ -2230,6 +2230,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_cosmic_text"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cosmic-text",
+ "gpui",
+ "gpui_util",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "profiling",
+ "smallvec",
+ "swash",
+ "ttf-parser",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "zed-font-kit",
+]
+
+[[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
 dependencies = [
@@ -2264,6 +2284,7 @@ dependencies = [
  "criterion",
  "gpui",
  "gpui_bench_metrics",
+ "gpui_cosmic_text",
  "gpui_platform_ios",
  "gpui_platform_linux",
  "gpui_platform_macos",
@@ -2347,6 +2368,7 @@ dependencies = [
  "filedescriptor",
  "futures",
  "gpui",
+ "gpui_cosmic_text",
  "gpui_http_client",
  "gpui_renderer_wgpu",
  "gpui_util",
@@ -2423,6 +2445,7 @@ dependencies = [
  "console_error_panic_hook",
  "futures",
  "gpui",
+ "gpui_cosmic_text",
  "gpui_http_client",
  "gpui_renderer_wgpu",
  "gpui_scheduler",
@@ -2500,27 +2523,20 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "cosmic-text",
  "criterion",
  "etagere",
  "gpui",
+ "gpui_cosmic_text",
  "gpui_util",
  "image",
- "itertools 0.14.0",
  "js-sys",
  "log",
  "naga",
  "parking_lot",
- "profiling",
  "raw-window-handle",
  "smallvec",
- "swash",
- "ttf-parser",
- "unicode-bidi",
- "unicode-segmentation",
  "web-sys",
  "wgpu",
- "zed-font-kit",
 ]
 
 [[package]]

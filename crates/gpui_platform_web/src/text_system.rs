@@ -8,7 +8,7 @@ use gpui::{
     MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, point, px, size,
 };
-use gpui_renderer_wgpu::CosmicTextSystem;
+use gpui_cosmic_text::CosmicTextSystem;
 use gpui_util::collections::FxHashMap;
 use parking_lot::RwLock;
 use std::{borrow::Cow, sync::Arc};

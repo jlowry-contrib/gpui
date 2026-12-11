@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/bench_metrics",
     "crates/gpui",
+    "crates/gpui_cosmic_text",
     "crates/gpui_macros",
     "crates/gpui_platform",
     "crates/gpui_platform_apple",
@@ -31,6 +32,7 @@ repository = "https://github.com/zed-industries/gpui"
 bench_metrics = { path = "crates/bench_metrics" , package = "gpui_bench_metrics", version = "=0.3.0" }
 derive_refineable = { path = "crates/refineable/derive_refineable" , package = "gpui_derive_refineable", version = "=0.3.0" }
 gpui = { path = "crates/gpui", default-features = false , package = "gpui", version = "=0.3.0" }
+gpui_cosmic_text = { path = "crates/gpui_cosmic_text" , package = "gpui_cosmic_text", version = "=0.3.0" }
 gpui_macros = { path = "crates/gpui_macros" , package = "gpui-macros", version = "=0.3.0" }
 gpui_platform = { path = "crates/gpui_platform", default-features = false , package = "gpui_platform", version = "=0.3.0" }
 gpui_platform_apple = { path = "crates/gpui_platform_apple" , package = "gpui_platform_apple", version = "=0.3.0" }

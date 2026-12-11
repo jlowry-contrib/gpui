@@ -84,7 +84,7 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
 /// Returns the current platform's text system for benchmark contexts, built once per
 /// thread and shared by every context on it.
 ///
-/// On Linux, builds [`gpui_renderer_wgpu::CosmicTextSystem`] directly so benchmarks get real text
+/// On Linux, builds [`gpui_cosmic_text::CosmicTextSystem`] directly so benchmarks get real text
 /// shaping with `--features bench-support` alone, without requiring `x11`/`wayland` or
 /// spawning a full platform dispatcher.
 #[cfg(feature = "bench-support")]
@@ -93,7 +93,7 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
         static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = {
             #[cfg(target_os = "linux")]
             {
-                std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
+                std::sync::Arc::new(gpui_cosmic_text::CosmicTextSystem::new("IBM Plex Sans"))
             }
             #[cfg(not(target_os = "linux"))]
             {

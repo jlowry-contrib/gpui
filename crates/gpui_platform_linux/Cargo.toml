@@ -20,6 +20,7 @@ test-support = ["gpui/test-support"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
+    "dep:gpui_cosmic_text",
     "ashpd/wayland",
 
     "calloop-wayland-source",
@@ -38,6 +39,7 @@ wayland = [
 x11 = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
+    "dep:gpui_cosmic_text",
     "ashpd",
 
     "as-raw-xcb-connection",
@@ -61,6 +63,7 @@ bytemuck.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
+gpui_cosmic_text = { workspace = true, optional = true, features = ["font-kit"] }
 gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
 http_client.workspace = true
 libc.workspace = true
