@@ -21,7 +21,16 @@
 //!   upload buffers) per slot can write the current one without racing the GPU.
 //! - **Lifetime.** The renderer holds a clone of every painter it draws in a frame until
 //!   that frame's fence has signalled, so a painter's `Drop` runs only once the GPU no
-//!   longer uses its objects. A painter releases its own objects in `Drop`.
+//!   longer uses its objects. A painter releases its own objects in `Drop`. A resource
+//!   a frame writes or reads must outlive that frame's fence: a command list holds no
+//!   reference to what it names. The renderer keeps a reference to every resource
+//!   [`D3D12CustomPrepare::write_buffer`] and [`D3D12CustomPrepare::write_image`] write
+//!   until the frame's fence, but that keeps only the COM object: a placed resource's
+//!   memory belongs to the allocator, and freeing its allocation early lets
+//!   `gpu_allocator` hand the range to another allocation while the GPU still uses it.
+//!   So a painter replacing a resource mid-flight (a buffer that grows, say) frees the
+//!   old one only after the fences of the frames that used it, for instance by keeping it
+//!   per frame slot until that slot's next `prepare`, or until the painter's `Drop`.
 //! - **Memory.** A painter allocates its memory from [`D3D12CustomPrepare::allocator`],
 //!   the device's one `gpu_allocator` allocator, and frees it there.
 //! - **Device loss.** When the renderer loses its device it calls
@@ -33,6 +42,15 @@
 //!   [`D3D12CustomPrepare::device_generation`] has changed, and the painter rebuilds from
 //!   the new device and allocator at its next `prepare`. The renderer never hands a
 //!   painter an old device.
+//!
+//!   The renderer can reach only the painter objects it has drawn, and only while
+//!   something keeps them alive. So every object made from `prepare`'s device or
+//!   allocator must be owned by, or released through, the painter object passed to
+//!   [`D3D12CustomPaint::new`] and kept from frame to frame. Device objects kept elsewhere
+//!   (state shared by painters wrapped afresh each frame, objects handed to other code)
+//!   are the application's to release on a device loss. Until everything holding the lost
+//!   device lets go, recovery waits: each attempt to make the next device fails, and the
+//!   failure is logged as a warning every 5 seconds.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -101,6 +119,10 @@ impl D3D12CustomTargets {
 /// anything of the frame.
 pub struct D3D12CustomPrepare<'a> {
     /// The renderer's device.
+    ///
+    /// For information: [`Self::write_buffer`] and [`Self::write_image`] check resources
+    /// against the renderer's device, kept privately, whatever a painter does to this
+    /// field.
     pub device: &'a ID3D12Device,
     /// The one direct queue the renderer submits to.
     pub queue: &'a ID3D12CommandQueue,
@@ -127,10 +149,14 @@ pub struct D3D12CustomPrepare<'a> {
     /// Changes whenever the renderer recovers from a lost device: objects made under
     /// another generation are dropped (see [`D3D12CustomPainter::device_lost`]).
     pub device_generation: u64,
+    /// The renderer's device, which the uploads check resources against.
+    owner: &'a ID3D12Device,
     /// The frame's command list, which the uploads record into.
-    pub(crate) recording: &'a ID3D12GraphicsCommandList,
+    recording: &'a ID3D12GraphicsCommandList,
+    /// The resources the uploads wrote, kept by the renderer until the frame's fence.
+    written: &'a mut Vec<ID3D12Resource>,
     /// The frame slot's upload area.
-    pub(crate) uploads: &'a mut UploadArea,
+    uploads: &'a mut UploadArea,
 }
 
 impl<'a> D3D12CustomPrepare<'a> {
@@ -156,6 +182,7 @@ impl<'a> D3D12CustomPrepare<'a> {
         frame_slot: usize,
         device_generation: u64,
         uploads: &'a mut UploadArea,
+        written: &'a mut Vec<ID3D12Resource>,
     ) -> Self {
         Self {
             device,
@@ -167,7 +194,9 @@ impl<'a> D3D12CustomPrepare<'a> {
             frame_slot,
             frames_in_flight: FRAMES_IN_FLIGHT,
             device_generation,
+            owner: device,
             recording: command_list,
+            written,
             uploads,
         }
     }
@@ -194,9 +223,15 @@ impl<'a> D3D12CustomPrepare<'a> {
     /// `offset..offset + data.len()` is not inside it, or when the upload area can't grow
     /// to hold `data`. Empty `data` records nothing.
     ///
-    /// The one thing this can't check is `state_before`. A wrong one is a GPU-side error
-    /// (the debug layer reports it; without it the copy or later reads may give wrong
-    /// results, or the device may be removed), never unsafety in the CPU's memory.
+    /// `buffer` must outlive the fence of this frame and of every frame that reads it (see
+    /// the module's "Lifetime"). The renderer keeps a reference to it until this frame's
+    /// fence; with a placed resource, its allocation must also stay unfreed that long, or
+    /// `gpu_allocator` may reuse the range while the GPU still writes it, whatever the
+    /// reference count.
+    ///
+    /// What this can't check is `state_before`. A wrong one is a GPU-side error (the debug
+    /// layer reports it; without it the copy or later reads may give wrong results, or the
+    /// device may be removed), not a CPU-side write out of bounds.
     pub fn write_buffer(
         &mut self,
         buffer: &ID3D12Resource,
@@ -204,7 +239,7 @@ impl<'a> D3D12CustomPrepare<'a> {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
-        check_buffer_write(self.device, buffer, offset, data.len())?;
+        check_buffer_write(self.owner, buffer, offset, data.len())?;
         record_buffer_upload(
             self.recording,
             self.uploads,
@@ -212,7 +247,9 @@ impl<'a> D3D12CustomPrepare<'a> {
             state_before,
             offset,
             data,
-        )
+        )?;
+        self.written.push(buffer.clone());
+        Ok(())
     }
 
     /// Copies `data` into the box of `extent` (width, height, depth) texels at `offset`
@@ -238,8 +275,8 @@ impl<'a> D3D12CustomPrepare<'a> {
     /// is less than a row of the box or `data` doesn't hold every row, or when the upload
     /// area can't grow to hold it.
     ///
-    /// As for [`Self::write_buffer`], a wrong `state_before` is a GPU-side error, never
-    /// unsafety in the CPU's memory.
+    /// As for [`Self::write_buffer`], `image` (and its allocation) must outlive the fences
+    /// of the frames that write or read it, and a wrong `state_before` is a GPU-side error.
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature shared with the Vulkan renderer"
@@ -254,7 +291,7 @@ impl<'a> D3D12CustomPrepare<'a> {
         bytes_per_row: u32,
         data: &[u8],
     ) -> Result<()> {
-        check_image_write(self.device, image, subresource, offset, extent)?;
+        check_image_write(self.owner, image, subresource, offset, extent)?;
         record_texture_upload(
             self.recording,
             self.uploads,
@@ -265,7 +302,9 @@ impl<'a> D3D12CustomPrepare<'a> {
             extent,
             bytes_per_row,
             data,
-        )
+        )?;
+        self.written.push(image.clone());
+        Ok(())
     }
 
     /// How many pages the upload area holds now, for tests.
@@ -293,6 +332,12 @@ pub struct D3D12CustomPaintInfo {
 /// Draws a custom primitive with Direct3D 12.
 ///
 /// The renderer calls the painter on the thread that draws the window.
+///
+/// Every object a painter makes from [`D3D12CustomPrepare`]'s device or allocator must be
+/// owned by, or released through, this painter object, kept alive from frame to frame:
+/// on a device loss the renderer can only ask the painters it has drawn to let go
+/// ([`device_lost`](Self::device_lost)), and Direct3D 12 makes no new device while
+/// anything holds the lost one (see the module's "Device loss").
 pub trait D3D12CustomPainter: Send + Sync + 'static {
     /// Creates or updates GPU resources before GPUI draws the frame: pipeline states,
     /// uploads ([`D3D12CustomPrepare::write_buffer`] and
@@ -314,8 +359,12 @@ pub trait D3D12CustomPainter: Send + Sync + 'static {
     /// included, freeing allocations into that allocator first. Direct3D 12 can't make a
     /// new device while anything still holds the lost one, so recovery waits on this.
     ///
-    /// Called by every renderer that has drawn the painter, once for each loss, after the
-    /// GPU has finished every frame of the lost device. The next
+    /// Called by every renderer that has drawn the painter, once for each loss (or when
+    /// such a renderer is dropped during a loss), after the GPU has finished every frame of
+    /// the lost device. Only objects this painter object owns or can release are let go:
+    /// device objects kept elsewhere, such as state shared by painters wrapped afresh each
+    /// frame or objects handed to other code, must be released by the application, and
+    /// recovery waits until they are, logging a warning every 5 seconds. The next
     /// [`prepare`](Self::prepare) has a new
     /// [`device_generation`](D3D12CustomPrepare::device_generation), from which the
     /// painter rebuilds.
@@ -517,6 +566,7 @@ mod tests {
         PaintCustom, Point, Quad, RenderGlyphParams, Scene, SpriteAnimationId,
         TransformationMatrix, WindowBackgroundAppearance,
     };
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_DEFAULT;
     use windows::Win32::Graphics::{
         Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile, ID3DBlob},
         Direct3D12::{
@@ -1570,5 +1620,117 @@ mod tests {
         assert_eq!(*pages.lock().unwrap(), Some((1, 2)));
         drop(kept);
         assert_eq!(renderer.debug_layer_errors(), Vec::<String>::new());
+    }
+
+    /// The public count of COM references to `resource`.
+    fn ref_count(resource: &ID3D12Resource) -> u32 {
+        let raw = resource.as_raw();
+        // SAFETY: `resource` keeps the object alive; AddRef then Release leaves its count
+        // as it was, and Release returns it.
+        unsafe {
+            let vtable = &**raw.cast::<*const windows::core::IUnknown_Vtbl>();
+            (vtable.AddRef)(raw);
+            (vtable.Release)(raw)
+        }
+    }
+
+    /// A buffer the painter writes, then drops in the same `prepare`, is kept by the
+    /// renderer until the frame's fence. The queue is held, so the frame is in flight.
+    #[test]
+    fn a_written_resource_dropped_in_prepare_lives_until_the_fence() {
+        let _one = one_renderer_at_a_time();
+        let (shared, mut renderer) = renderer(64, 32);
+        let observer: Arc<Mutex<Option<ID3D12Resource>>> = Arc::default();
+        let probe = Arc::new(Probe(Box::new({
+            let observer = observer.clone();
+            move |cx: &mut D3D12CustomPrepare<'_>| {
+                let mut buffer: Option<ID3D12Resource> = None;
+                // SAFETY: the descriptions live across the call; `buffer` receives it.
+                unsafe {
+                    cx.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &buffer_desc(256),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                }
+                .unwrap();
+                let buffer = buffer.unwrap();
+                cx.write_buffer(&buffer, D3D12_RESOURCE_STATE_COMMON, 0, &[1; 256])
+                    .unwrap();
+                *observer.lock().unwrap() = Some(buffer.clone());
+                // The painter lets go of its own reference.
+                drop(buffer);
+            }
+        })));
+        let scene = single_scene(probe);
+        let gate = close_queue(&shared);
+        renderer
+            .draw(&scene, WindowBackgroundAppearance::Opaque)
+            .unwrap();
+        let buffer = observer.lock().unwrap().take().expect("prepared");
+        assert_eq!(ref_count(&buffer), 2, "not held for the frame in flight");
+
+        let opener = open_after(&gate, Duration::from_millis(300));
+        render(&mut renderer, &Scene::default());
+        opener.join().unwrap();
+        assert_eq!(ref_count(&buffer), 1, "held past the frame's fence");
+        assert_eq!(renderer.debug_layer_errors(), Vec::<String>::new());
+    }
+
+    /// A renderer dropped during a device loss, never recovered, still tells the painters
+    /// only it drew to let go of the lost device, so the session's other renderer recovers.
+    #[test]
+    fn a_renderer_dropped_during_a_loss_tells_its_painters() {
+        let _one = one_renderer_at_a_time();
+        let session = D3D12Session::new_warp(true).unwrap();
+        let new_renderer = || {
+            D3D12Renderer::new(
+                session.shared.clone(),
+                Output::Texture,
+                size(64, 32),
+                font_params(),
+            )
+            .unwrap()
+        };
+        let mut first = new_renderer();
+        let mut second = new_renderer();
+        let fill = Fill::new(GREEN_F);
+        let scene = single_scene(fill.clone());
+        render(&mut first, &scene);
+        render(&mut second, &Scene::default());
+        let generation = second.device_generation().unwrap();
+
+        let recovered: Arc<Mutex<Option<D3D12Session>>> = Arc::default();
+        let mut monitor = session.device_monitor({
+            let recovered = recovered.clone();
+            move |session| *recovered.lock().unwrap() = Some(session.clone())
+        });
+        {
+            let device: ID3D12Device5 = first.device().unwrap().cast().unwrap();
+            // SAFETY: plain COM call; removing the device is what the test is for.
+            unsafe { device.RemoveDevice() };
+        }
+        monitor().unwrap();
+        let snapshot = recovered
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the monitor reported the device loss");
+        drop(first);
+        assert_eq!(fill.device_losses.load(Ordering::SeqCst), 1);
+        assert!(fill.resources.lock().unwrap().is_none(), "kept its objects");
+
+        snapshot.recover_renderer(&mut second).unwrap();
+        second.mark_drawable();
+        assert_eq!(second.device_generation(), Some(generation + 1));
+        assert_eq!(pixel(&render(&mut second, &scene), 32, 16), GREEN);
+        assert_eq!(fill.generations(), [generation, generation + 1]);
+        assert_eq!(second.debug_layer_errors(), Vec::<String>::new());
     }
 }

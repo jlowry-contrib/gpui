@@ -548,6 +548,17 @@ impl D3D12Renderer {
 
 impl Drop for D3D12Renderer {
     fn drop(&mut self) {
+        // Dropped during a device loss, before its recovery: the painters only this
+        // renderer drew must still let go of the lost device.
+        let lost = self.gpu.as_ref().is_some_and(|gpu| {
+            !self.shared.is_current(gpu.devices.generation) || {
+                // SAFETY: plain COM call on a valid device.
+                unsafe { gpu.devices.device.GetDeviceRemovedReason() }.is_err()
+            }
+        });
+        if lost {
+            self.release_device();
+        }
         // No longer a paused renderer for the device monitor to wait for.
         self.set_skip_draws(false);
     }
@@ -714,6 +725,7 @@ impl Gpu {
     /// (weakly) to be told of a device loss.
     fn prepare_custom_painters(&mut self, slot: FrameSlot, scene: &Scene) {
         let mut prepared: Vec<Arc<dyn D3D12CustomPainter>> = Vec::new();
+        let mut written: Vec<ID3D12Resource> = Vec::new();
         let viewport_size = Size {
             width: DevicePixels(i32::try_from(self.target.width).unwrap_or(i32::MAX)),
             height: DevicePixels(i32::try_from(self.target.height).unwrap_or(i32::MAX)),
@@ -738,7 +750,11 @@ impl Gpu {
                 slot.0,
                 devices.generation,
                 uploads,
+                &mut written,
             ));
+        }
+        if !written.is_empty() {
+            self.frames.defer_release(Box::new(written));
         }
         if prepared.is_empty() {
             return;
