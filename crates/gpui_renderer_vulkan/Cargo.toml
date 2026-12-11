@@ -14,6 +14,11 @@ workspace = true
 path = "src/gpui_renderer_vulkan.rs"
 doctest = false
 
+[features]
+default = []
+bench-support = ["gpui/bench-support", "dep:image"]
+test-support = ["gpui/test-support", "dep:image"]
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 anyhow.workspace = true
 ash.workspace = true
@@ -22,6 +27,7 @@ etagere.workspace = true
 gpu-allocator.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
+image = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
 
@@ -30,5 +36,8 @@ parking_lot.workspace = true
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
+# The headless renderer's trait, `PlatformHeadlessRenderer`, as the wgpu crate's tests take it.
+gpui = { path = "../../crates/gpui", default-features = false, package = "gpui", features = ["bench-support"] }
+image.workspace = true
 # The layout test reads the same WGSL's struct layouts.
 naga = { version = "31.0.1", features = ["wgsl-in"] }

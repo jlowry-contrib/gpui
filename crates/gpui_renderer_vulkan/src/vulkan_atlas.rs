@@ -170,6 +170,15 @@ impl VulkanAtlas {
         });
     }
 
+    /// Clears the atlas, as [`VulkanAtlas::clear`] does, and destroys its images at once
+    /// rather than after a later frame's fence. Call it only once no frame that may sample
+    /// them is still running: a renderer calls it after waiting for its frames, before it
+    /// goes, as windows can keep the atlas longer than the device.
+    pub(crate) fn release_textures(&self) {
+        self.clear();
+        self.state.lock().backend.retired.clear();
+    }
+
     /// Handles device loss: waits for the old device, destroys every texture on it, and
     /// moves the atlas to `context`'s device, where textures are made again as needed.
     /// Call it from the thread that submits to the old device's queue, before the old
@@ -767,7 +776,7 @@ fn swizzle_upload_data<'a>(bytes: &'a [u8], format: vk::Format) -> Cow<'a, [u8]>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::frame::FrameSlots;
     use crate::upload::tests::read_image;
@@ -792,7 +801,7 @@ mod tests {
     }
 
     /// The number of live allocations the atlas made.
-    fn atlas_allocations(context: &VulkanContext) -> usize {
+    pub(crate) fn atlas_allocations(context: &VulkanContext) -> usize {
         context
             .allocator()
             .lock()
@@ -804,7 +813,7 @@ mod tests {
             .count()
     }
 
-    fn image_key(image_id: usize) -> AtlasKey {
+    pub(crate) fn image_key(image_id: usize) -> AtlasKey {
         AtlasKey::Image(RenderImageParams {
             image_id: ImageId(image_id),
             frame_index: 0,

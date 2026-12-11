@@ -2528,6 +2528,7 @@ dependencies = [
  "gpu-allocator",
  "gpui",
  "gpui_util",
+ "image",
  "log",
  "naga",
  "parking_lot",

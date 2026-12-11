@@ -2,10 +2,16 @@
 #![cfg(any(target_os = "linux", target_os = "freebsd"))]
 
 mod frame;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+mod headless;
 mod layout;
+mod pipelines;
 pub mod shaders;
 mod upload;
 mod vulkan_atlas;
 mod vulkan_context;
+mod vulkan_renderer;
 
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use headless::VulkanHeadlessRenderer;
 pub use vulkan_context::{CompositorGpuHint, GpuContext, VulkanContext};
