@@ -567,9 +567,15 @@ unsafe extern "system" fn on_debug_message(
 }
 
 /// Drops `context` and asserts that validation reported no error over its whole life,
-/// its destruction included.
+/// its destruction included, and that nothing still holds its allocator (which would leak
+/// the device).
 #[cfg(test)]
 pub(crate) fn assert_no_validation_errors(context: VulkanContext) {
+    assert_eq!(
+        Arc::strong_count(&context.allocator),
+        1,
+        "an allocator handle outlives the test's resources"
+    );
     let errors = context.validation_errors();
     drop(context);
     assert_eq!(
