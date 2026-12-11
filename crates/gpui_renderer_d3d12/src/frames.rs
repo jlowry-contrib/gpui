@@ -160,8 +160,20 @@ impl Frames {
         Ok(value)
     }
 
-    /// Waits for every submitted frame, then runs every deferred release.
+    /// Waits for every submitted frame, then runs every deferred release. Refused while
+    /// a frame is recording: that frame's deferred objects are for commands not yet
+    /// submitted, so the GPU has yet to use them.
     pub(crate) fn wait_idle(&mut self) -> Result<()> {
+        if self.recording {
+            bail!("wait_idle called while a frame is recording; submit it first");
+        }
+        self.wait_for_all_and_release()
+    }
+
+    /// Waits for the last signalled value, then drops every slot's deferred objects.
+    /// Only safe when no frame is recording or the recording frame will never be
+    /// submitted.
+    fn wait_for_all_and_release(&mut self) -> Result<()> {
         self.wait_for(self.last_signalled)?;
         for slot in &mut self.slots {
             slot.releases.clear();
@@ -186,9 +198,10 @@ impl Frames {
 
 impl Drop for Frames {
     /// Waits for the GPU before the slots' command allocators, upload areas and deferred
-    /// objects go.
+    /// objects go. A frame still recording is never submitted, so the GPU never sees
+    /// its objects and they may go with the rest.
     fn drop(&mut self) {
-        if let Err(error) = self.wait_idle() {
+        if let Err(error) = self.wait_for_all_and_release() {
             log::error!("Waiting for the GPU before releasing frames: {error:#}");
         }
     }
@@ -238,6 +251,29 @@ mod tests {
         );
         frames.submit(&devices.queue).unwrap();
         frames.wait_idle().unwrap();
+        assert_eq!(devices.debug_layer_errors(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wait_idle_while_recording_is_refused_and_keeps_that_frames_objects() {
+        let devices = Devices::new_warp(0).unwrap();
+        let mut frames = Frames::new(&devices).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        frames.begin().unwrap();
+        frames.defer_release(Box::new(Flag(alive.clone())));
+        assert!(frames.wait_idle().is_err(), "wait_idle mid-recording");
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "released before its frame ran"
+        );
+        frames.submit(&devices.queue).unwrap();
+        assert!(alive.load(Ordering::SeqCst), "released at its own submit");
+        frames.wait_idle().unwrap();
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "kept past wait_idle after submit"
+        );
         assert_eq!(devices.debug_layer_errors(), Vec::<String>::new());
     }
 

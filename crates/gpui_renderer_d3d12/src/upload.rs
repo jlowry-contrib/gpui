@@ -259,7 +259,8 @@ pub(crate) fn record_buffer_upload(
     let (src, src_offset, mapped) = area.allocate(size, 16)?;
     // SAFETY: `allocate` reserved `data.len()` bytes at `mapped` for this upload.
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), mapped, data.len()) };
-    // SAFETY: valid resources; the barriers borrow `dst` for the calls only.
+    // SAFETY: valid resources; the barriers borrow `dst` (`transition`'s contract) only
+    // for the calls they are passed to, and are never unwrapped.
     unsafe {
         if state_before != D3D12_RESOURCE_STATE_COPY_DEST {
             list.ResourceBarrier(&[transition(
@@ -391,8 +392,8 @@ pub(crate) fn record_texture_upload(
         }
     }
     layout.Offset = src_offset;
-    // SAFETY: valid resources; the copy locations and barriers borrow them for the calls
-    // only.
+    // SAFETY: valid resources; the copy locations and barriers borrow them (the helpers'
+    // contract) only for the calls they are passed to, and are never unwrapped.
     unsafe {
         if state_before != D3D12_RESOURCE_STATE_COPY_DEST {
             list.ResourceBarrier(&[transition(
@@ -420,16 +421,28 @@ pub(crate) fn record_texture_upload(
     Ok(())
 }
 
-/// Borrows `resource` for a structure the `windows` crate holds it in `ManuallyDrop`,
-/// without a reference count: the structure must not outlive `resource`.
-fn borrow(resource: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
-    // SAFETY: `Option<ID3D12Resource>` has the layout of the interface pointer; the copy
-    // is never released (`ManuallyDrop`), so the count stays balanced.
+/// Copies the interface pointer of `resource` into the `ManuallyDrop` field the `windows`
+/// crate keeps it in, without a reference count.
+///
+/// # Safety
+///
+/// The result must not outlive `resource`, and must never be taken out of its
+/// `ManuallyDrop` and dropped (that would release a reference never added).
+unsafe fn borrow(resource: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
+    // SAFETY: `Option<ID3D12Resource>` has the layout of the interface pointer; the
+    // caller keeps the copy in `ManuallyDrop`, never released, and within `resource`'s
+    // life, so the count stays balanced.
     unsafe { std::mem::transmute_copy(resource) }
 }
 
-/// A transition barrier of `subresource` of `resource` (which it borrows, see [`borrow`]).
-pub(crate) fn transition(
+/// A transition barrier of `subresource` of `resource`, which it holds without a
+/// reference count.
+///
+/// # Safety
+///
+/// As [`borrow`]: use the barrier only while `resource` lives (pass it straight to
+/// `ResourceBarrier`), and never take `pResource` out of its `ManuallyDrop`.
+pub(crate) unsafe fn transition(
     resource: &ID3D12Resource,
     subresource: u32,
     before: D3D12_RESOURCE_STATES,
@@ -440,7 +453,8 @@ pub(crate) fn transition(
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: borrow(resource),
+                // SAFETY: the caller's contract is `borrow`'s.
+                pResource: unsafe { borrow(resource) },
                 Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
@@ -449,13 +463,20 @@ pub(crate) fn transition(
     }
 }
 
-/// A copy location of `subresource` of the texture `resource` (borrowed, see [`borrow`]).
-pub(crate) fn subresource_index(
+/// A copy location of `subresource` of the texture `resource`, which it holds without a
+/// reference count.
+///
+/// # Safety
+///
+/// As [`borrow`]: use the location only while `resource` lives (pass it straight to
+/// `CopyTextureRegion`), and never take `pResource` out of its `ManuallyDrop`.
+pub(crate) unsafe fn subresource_index(
     resource: &ID3D12Resource,
     subresource: u32,
 ) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
-        pResource: borrow(resource),
+        // SAFETY: the caller's contract is `borrow`'s.
+        pResource: unsafe { borrow(resource) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             SubresourceIndex: subresource,
@@ -463,14 +484,20 @@ pub(crate) fn subresource_index(
     }
 }
 
-/// A copy location of texels laid out by `footprint` in the buffer `resource` (borrowed,
-/// see [`borrow`]).
-pub(crate) fn placed_footprint(
+/// A copy location of texels laid out by `footprint` in the buffer `resource`, which it
+/// holds without a reference count.
+///
+/// # Safety
+///
+/// As [`borrow`]: use the location only while `resource` lives (pass it straight to
+/// `CopyTextureRegion`), and never take `pResource` out of its `ManuallyDrop`.
+pub(crate) unsafe fn placed_footprint(
     resource: &ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
-        pResource: borrow(resource),
+        // SAFETY: the caller's contract is `borrow`'s.
+        pResource: unsafe { borrow(resource) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: footprint,
