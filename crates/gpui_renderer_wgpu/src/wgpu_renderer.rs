@@ -2598,6 +2598,16 @@ impl QueryPool {
 ))]
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque)
+    }
+
+    /// A renderer that blends with premultiplied alpha, as a transparent window's does
+    /// where the compositor takes premultiplied alpha.
+    pub fn new_premultiplied_alpha() -> anyhow::Result<Self> {
+        Self::with_alpha_mode(wgpu::CompositeAlphaMode::PreMultiplied)
+    }
+
+    fn with_alpha_mode(alpha_mode: wgpu::CompositeAlphaMode) -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
@@ -2605,12 +2615,7 @@ impl WgpuHeadlessRenderer {
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
         let atlas = Arc::new(WgpuAtlas::from_context(&context));
-        let core = WgpuRendererCore::new(
-            &context,
-            atlas,
-            target_format,
-            wgpu::CompositeAlphaMode::Opaque,
-        );
+        let core = WgpuRendererCore::new(&context, atlas, target_format, alpha_mode);
 
         Ok(Self {
             context,

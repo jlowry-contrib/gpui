@@ -435,7 +435,7 @@ impl VulkanContext {
     }
 
     /// The count of validation errors reported so far, for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn validation_errors(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.validation_errors)
     }

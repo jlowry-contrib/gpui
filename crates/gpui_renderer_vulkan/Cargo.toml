@@ -36,6 +36,13 @@ parking_lot.workspace = true
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
+# The crate's own `test-support` items (`VulkanHeadlessRenderer`), for the integration tests.
+gpui_renderer_vulkan = { path = ".", features = ["test-support"] }
+# `tests/agree_with_wgpu.rs` draws each scene with wgpu's headless renderer too; never a
+# normal dependency.
+gpui_renderer_wgpu = { workspace = true, features = ["test-support"] }
+# Logs which device each renderer chose, with `RUST_LOG=info`.
+env_logger.workspace = true
 # The headless renderer's trait, `PlatformHeadlessRenderer`, as the wgpu crate's tests take it.
 gpui = { path = "../../crates/gpui", default-features = false, package = "gpui", features = ["bench-support"] }
 image.workspace = true

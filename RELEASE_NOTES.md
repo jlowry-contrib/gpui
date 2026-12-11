@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_renderer_wgpu: `WgpuHeadlessRenderer::new_premultiplied_alpha`, behind `test-support`, renders headless with premultiplied alpha, as a transparent window does.
+
 ### Changed
 
 ### Fixed

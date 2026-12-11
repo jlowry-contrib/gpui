@@ -22,7 +22,7 @@ pub struct VulkanHeadlessRenderer {
     render_target: Option<HeadlessRenderTarget>,
     core: DrawCore,
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-support")),
         expect(
             dead_code,
             reason = "held, not read: it keeps the shared context alive until the core is gone"
@@ -56,9 +56,19 @@ impl VulkanHeadlessRenderer {
         Self::with_context(Rc::new(std::cell::RefCell::new(None)))
     }
 
+    /// A renderer on a context of its own that blends with premultiplied alpha, as a
+    /// transparent window's does where the compositor takes premultiplied alpha.
+    pub fn new_premultiplied_alpha() -> Result<Self> {
+        Self::with_alpha(Rc::new(std::cell::RefCell::new(None)), true)
+    }
+
     /// A renderer sharing `gpu_context`'s device, as a client's windows do; when it holds
     /// no context yet, one is opened and put in it.
     pub fn with_context(gpu_context: GpuContext) -> Result<Self> {
+        Self::with_alpha(gpu_context, false)
+    }
+
+    fn with_alpha(gpu_context: GpuContext, premultiplied_alpha: bool) -> Result<Self> {
         let core = {
             let mut slot = gpu_context.borrow_mut();
             let context = match &mut *slot {
@@ -67,7 +77,7 @@ impl VulkanHeadlessRenderer {
             };
             let format = headless_target_format(context)?;
             let atlas = Arc::new(VulkanAtlas::new(context)?);
-            DrawCore::new(context, atlas, format, false, CLEAR_COLOR)?
+            DrawCore::new(context, atlas, format, premultiplied_alpha, CLEAR_COLOR)?
         };
         Ok(Self {
             render_target: None,
@@ -203,9 +213,11 @@ impl VulkanHeadlessRenderer {
         self.core.supports_dual_source_blending()
     }
 
-    /// The validation error count of the renderer's context now, for tests.
-    #[cfg(test)]
-    pub(crate) fn validation_errors(&self) -> Arc<std::sync::atomic::AtomicU64> {
+    /// The count of validation errors its context reports, for tests: errors met while the
+    /// context is destroyed are counted too, so it can be read after the renderer is gone.
+    /// Validation is on only with `GPUI_VULKAN_VALIDATION=1` in debug builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn validation_errors(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.gpu_context
             .borrow()
             .as_ref()
