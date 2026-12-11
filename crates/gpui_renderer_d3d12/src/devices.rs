@@ -194,7 +194,7 @@ impl Devices {
     /// The errors (and corruptions) the debug layer has recorded on the device. Empty
     /// when the debug layer is absent (Graphics Tools not installed).
     #[cfg(test)]
-    fn debug_layer_errors(&self) -> Vec<String> {
+    pub(crate) fn debug_layer_errors(&self) -> Vec<String> {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR,
             ID3D12InfoQueue,

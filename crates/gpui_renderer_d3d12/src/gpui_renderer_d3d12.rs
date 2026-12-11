@@ -17,3 +17,15 @@ mod shaders;
     expect(dead_code, reason = "the renderer that uses the device comes later")
 )]
 mod devices;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the renderer that draws frames comes later")
+)]
+mod frames;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the renderer that uploads comes later")
+)]
+mod upload;
