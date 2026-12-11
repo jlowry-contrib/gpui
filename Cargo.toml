@@ -12,6 +12,7 @@ members = [
     "crates/gpui_platform_web",
     "crates/gpui_platform_windows",
     "crates/gpui_renderer_d3d11",
+    "crates/gpui_renderer_d3d12",
     "crates/gpui_renderer_wgpu",
     "crates/gpui_scheduler",
     "crates/gpui_shared_string",
@@ -40,6 +41,7 @@ gpui_platform_macos = { path = "crates/gpui_platform_macos", default-features = 
 gpui_platform_web = { path = "crates/gpui_platform_web", default-features = false , package = "gpui_platform_web", version = "=0.3.0" }
 gpui_platform_windows = { path = "crates/gpui_platform_windows" , package = "gpui_platform_windows", version = "=0.3.0" }
 gpui_renderer_d3d11 = { path = "crates/gpui_renderer_d3d11" , package = "gpui_renderer_d3d11", version = "=0.3.0" }
+gpui_renderer_d3d12 = { path = "crates/gpui_renderer_d3d12" , package = "gpui_renderer_d3d12", version = "=0.3.0" }
 gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu" , package = "gpui_renderer_wgpu", version = "=0.3.0" }
 gpui_scheduler = { path = "crates/gpui_scheduler" , package = "gpui_scheduler", version = "=0.3.0" }
 gpui_shared_string = { path = "crates/gpui_shared_string" , package = "gpui_shared_string", version = "=0.3.0" }
@@ -84,6 +86,7 @@ flume = { version = "0.12", default-features = false, features = ["async"] }
 foreign-types = "0.5"
 futures = "0.3.34"
 futures-concurrency = "7.7.1"
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "d3d12"] }
 hdrhistogram = { version = "7", default-features = false }
 heapless = "0.9.2"
 heck = "0.5"

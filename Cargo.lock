@@ -2495,6 +2495,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_renderer_d3d12"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "etagere",
+ "find-msvc-tools",
+ "gpu-allocator",
+ "gpui",
+ "gpui_util",
+ "image",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
 dependencies = [

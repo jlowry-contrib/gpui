@@ -1,0 +1,13 @@
+//! A Direct3D 12 renderer for GPUI, ported from `gpui_renderer_d3d11`.
+//!
+//! The crate is empty on targets other than Windows.
+#![cfg(target_os = "windows")]
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the renderer that draws with the shaders comes later"
+    )
+)]
+mod shaders;
