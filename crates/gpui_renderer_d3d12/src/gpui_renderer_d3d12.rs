@@ -6,6 +6,7 @@
 #![cfg(target_os = "windows")]
 
 mod atlas;
+mod custom_paint;
 mod devices;
 mod frames;
 mod pipelines;
@@ -27,10 +28,23 @@ use anyhow::{Context as _, Result};
 use parking_lot::Mutex;
 use windows::Win32::{Foundation::HWND, Graphics::Direct3D12::ID3D12Device};
 
+pub use custom_paint::{
+    D3D12CustomPaint, D3D12CustomPaintInfo, D3D12CustomPainter, D3D12CustomPrepare,
+    D3D12CustomTargets,
+};
 use devices::Devices;
 pub use renderer::D3D12Renderer;
 use renderer::Output;
 use swap_chain::WindowHandle;
+
+// Every renderer object may move to another thread, and a session is shared between them.
+const _: () = {
+    const fn send<T: Send>() {}
+    const fn send_sync<T: Send + Sync>() {}
+    send::<D3D12Renderer>();
+    send_sync::<D3D12Session>();
+    send_sync::<D3D12CustomPaint>();
+};
 
 /// Text rendering preferences used by the glyph shaders, as `gpui_renderer_d3d11`'s.
 #[derive(Clone, Copy, Debug)]

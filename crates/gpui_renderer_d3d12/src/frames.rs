@@ -176,6 +176,12 @@ impl Frames {
         )
     }
 
+    /// The frame fence, whose value for a frame [`submit`](Self::submit) returns.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
     /// How many pages `slot`'s upload area holds.
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn upload_page_count(&self, slot: FrameSlot) -> usize {

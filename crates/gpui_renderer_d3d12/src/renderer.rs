@@ -5,9 +5,10 @@
 //! A frame flushes the atlas's pending uploads first, then writes every primitive kind's
 //! instance data into the frame slot's upload area, where the shaders read it through root
 //! SRVs. Each sprite batch writes its atlas texture's SRV into the slot's shader-visible
-//! descriptor heap, sized before the frame for the scene's sprite batches.
+//! descriptor heap, sized before the frame for the scene's sprite batches. Custom painters
+//! prepare before any of it is drawn, and paint at their place in the drawing order.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context as _, Result, ensure};
 use gpu_allocator::{
@@ -15,8 +16,9 @@ use gpu_allocator::{
     d3d12::{ResourceCategory, ResourceCreateDesc, ResourceStateOrBarrierLayout, ResourceType},
 };
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, PaintedPath, PlatformAtlas, PrimitiveBatch, Scene,
-    Size, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintCustom, PaintedPath, PlatformAtlas,
+    PrimitiveBatch, ScaledPixels, Scene, Size, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt as _;
 use windows::Win32::{
@@ -51,6 +53,10 @@ use windows::core::Interface as _;
 use crate::{
     FontRenderingParams, Shared,
     atlas::{AtlasGpuTexture, D3D12Atlas},
+    custom_paint::{
+        D3D12CustomPaint, D3D12CustomPaintInfo, D3D12CustomPainter, D3D12CustomPrepare,
+        D3D12CustomTargets, painter_key,
+    },
     devices::{AdapterKind, Devices},
     frames::{FRAMES_IN_FLIGHT, FrameSlot, Frames},
     pipelines::{
@@ -123,6 +129,9 @@ struct Gpu {
     sprite_heaps: [Option<SpriteHeap>; FRAMES_IN_FLIGHT],
     /// The atlas textures the frame being recorded draws from, kept to its fence.
     frame_textures: Vec<Arc<AtlasGpuTexture>>,
+    /// Every custom painter prepared on this device that may still be alive, told of a
+    /// device loss.
+    painters: Vec<Weak<dyn D3D12CustomPainter>>,
     target: Target,
     /// The copy of the target `render_to_image` reads, made at its first call after
     /// each resize.
@@ -342,13 +351,14 @@ impl D3D12Renderer {
     /// anything holds it. The new device's objects are made at the next
     /// [`mark_drawable`](Self::mark_drawable) or [`draw`](Self::draw).
     pub(crate) fn release_device(&mut self) {
-        self.notify_painters_of_device_loss();
         if let Some(mut gpu) = self.gpu.take() {
             // A removed device has completed every frame; a live one (devices invalidated
-            // after a failed resize) must finish them before their objects go.
+            // after a failed resize) must finish them before their objects go, the
+            // painters' included.
             if let Err(error) = gpu.frames.wait_idle() {
                 log::warn!("Waiting for the lost device's frames: {error:#}");
             }
+            gpu.notify_painters_of_device_loss();
             // The window's swap chain and composition target go with it, before new ones
             // are made for the window.
             drop(gpu);
@@ -356,10 +366,6 @@ impl D3D12Renderer {
         self.atlas.release();
         self.set_skip_draws(true);
     }
-
-    /// Tells the custom painters this renderer keeps that the device is lost, so they let
-    /// go of what they made on it.
-    fn notify_painters_of_device_loss(&self) {}
 
     /// The generation of the device the renderer draws on; `None` after a device loss
     /// until it is replaced.
@@ -399,6 +405,51 @@ impl D3D12Renderer {
         self.gpu
             .as_ref()
             .map_or((0, 0), |gpu| gpu.frames.fence_values())
+    }
+
+    /// The frame fence; `None` after a device loss until the device is replaced.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn frame_fence(&self) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Fence> {
+        Some(self.gpu.as_ref()?.frames.fence().clone())
+    }
+
+    /// Renders each of `scenes` in turn, each frame reading the target back into its own
+    /// buffer, submitting them all before waiting for any: so a frame may be recorded
+    /// while the one before is still in flight.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn render_frames_to_images(
+        &mut self,
+        scenes: &[&Scene],
+    ) -> Result<Vec<image::RgbaImage>> {
+        ensure!(!self.skip_draws, "render_frames_to_images while recovering");
+        let font_rendering_params = self.font_rendering_params;
+        let atlas = self.atlas.clone();
+        let gpu = self.ensure_gpu()?;
+        let mut readbacks = Vec::with_capacity(scenes.len());
+        let mut rendered = || -> Result<()> {
+            for scene in scenes {
+                let (color, _) = gpu.target.color()?;
+                gpu.readback = Some(Readback::new(&gpu.devices, color)?);
+                gpu.render(
+                    &atlas,
+                    font_rendering_params,
+                    scene,
+                    WindowBackgroundAppearance::Opaque,
+                    true,
+                )?;
+                readbacks.extend(gpu.readback.take());
+            }
+            Ok(())
+        };
+        let rendered = rendered();
+        // The readback buffers outlive every frame that copies into them.
+        gpu.frames.wait_idle()?;
+        rendered?;
+        let (width, height) = (gpu.target.width, gpu.target.height);
+        readbacks
+            .iter()
+            .map(|readback| readback.image(width, height))
+            .collect()
     }
 
     /// How many times the window's swap chain has presented.
@@ -473,13 +524,7 @@ impl D3D12Renderer {
         unsafe { gpu.devices.device.GetDeviceRemovedReason() }
             .context("The Direct3D 12 device was removed")?;
         let readback = gpu.readback.as_ref().context("the readback buffer")?;
-        let (width, height) = (gpu.target.width, gpu.target.height);
-        let mut pixels = readback.read(width, height)?;
-        // The target is BGRA; `RgbaImage` is RGBA.
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        image::RgbaImage::from_raw(width, height, pixels).context("Building an image of the target")
+        readback.image(gpu.target.width, gpu.target.height)
     }
 
     /// The name of the adapter the renderer draws on, as DXGI gives it.
@@ -519,6 +564,7 @@ impl Gpu {
             pipelines,
             sprite_heaps: Default::default(),
             frame_textures: Vec::new(),
+            painters: Vec::new(),
             target,
             readback: None,
             devices,
@@ -564,6 +610,7 @@ impl Gpu {
         atlas
             .flush(&mut self.frames)
             .context("Uploading atlas tiles")?;
+        self.prepare_custom_painters(slot, scene);
         self.prepare_sprite_heap(slot, sprite_batch_count(scene))?;
         let instances = {
             let (_, area) = self.frames.recording();
@@ -596,42 +643,31 @@ impl Gpu {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
         };
-        let scissor = RECT {
-            left: 0,
-            top: 0,
-            right: i32::try_from(width)?,
-            bottom: i32::try_from(height)?,
+        let frame_state = FrameState {
+            globals,
+            rtv,
+            dsv: target.dsv,
+            scissor: RECT {
+                left: 0,
+                top: 0,
+                right: i32::try_from(width)?,
+                bottom: i32::try_from(height)?,
+            },
+            path_buffers: (instances.path_tiles != 0)
+                .then_some((instances.path_curves, instances.path_paints)),
         };
         let presentable = target.is_swap_chain();
-        // SAFETY: the list is recording; the root signature, heap, globals, target and its
-        // descriptors are valid for the calls, the heap is kept by its slot until the
-        // frame's fence, and the swap chain's buffer is kept by the swap chain, which
-        // outlives every frame drawing into it (resize and recovery wait for them).
-        unsafe {
-            if presentable {
+        if presentable {
+            // SAFETY: the list is recording; the swap chain's buffer is kept by the swap
+            // chain, which outlives every frame drawing into it (resize and recovery wait
+            // for them), and the barrier borrows it for the call only.
+            unsafe {
                 list.ResourceBarrier(&[transition(
                     color,
                     0,
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 )]);
-            }
-            list.SetGraphicsRootSignature(&self.pipelines.root_signature);
-            list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
-            list.SetGraphicsRoot32BitConstants(
-                ROOT_GLOBAL_PARAMS,
-                GLOBAL_PARAMS_VALUES,
-                (&raw const globals).cast(),
-                0,
-            );
-            list.RSSetScissorRects(&[scissor]);
-            list.OMSetRenderTargets(1, Some(&rtv), false, Some(&target.dsv));
-            list.ClearRenderTargetView(rtv, &clear_color, None);
-            list.ClearDepthStencilView(target.dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            if instances.path_tiles != 0 {
-                list.SetGraphicsRootShaderResourceView(ROOT_PATH_CURVES, instances.path_curves);
-                list.SetGraphicsRootShaderResourceView(ROOT_PATH_PAINTS, instances.path_paints);
             }
         }
         let mut recorder = Recorder {
@@ -643,7 +679,14 @@ impl Gpu {
             textures: &mut self.frame_textures,
             width: width as f32,
             height: height as f32,
+            frame_state,
         };
+        recorder.bind_frame_state();
+        // SAFETY: the list is recording, with the target's views bound above.
+        unsafe {
+            list.ClearRenderTargetView(rtv, &clear_color, None);
+            list.ClearDepthStencilView(target.dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+        }
         // The barriers below are recorded even when drawing fails: the frame is submitted
         // all the same, and its buffer must end in `PRESENT`.
         let drawn = recorder.draw_scene(scene, &instances, depth_scale);
@@ -663,6 +706,66 @@ impl Gpu {
             }
         }
         drawn
+    }
+
+    /// Lets each custom painter in `scene` update its resources, once per frame however
+    /// many times it was painted, recording into the frame's command list before any of
+    /// the frame's draws. Every painter is kept until the frame's fence, and remembered
+    /// (weakly) to be told of a device loss.
+    fn prepare_custom_painters(&mut self, slot: FrameSlot, scene: &Scene) {
+        let mut prepared: Vec<Arc<dyn D3D12CustomPainter>> = Vec::new();
+        let viewport_size = Size {
+            width: DevicePixels(i32::try_from(self.target.width).unwrap_or(i32::MAX)),
+            height: DevicePixels(i32::try_from(self.target.height).unwrap_or(i32::MAX)),
+        };
+        let devices = &self.devices;
+        let (list, uploads) = self.frames.recording();
+        for custom in &scene.customs {
+            let Some(paint) = custom.painter.downcast_ref::<D3D12CustomPaint>() else {
+                continue;
+            };
+            let key = painter_key(&paint.0);
+            if prepared.iter().any(|painter| painter_key(painter) == key) {
+                continue;
+            }
+            prepared.push(paint.0.clone());
+            paint.0.prepare(&mut D3D12CustomPrepare::new(
+                &devices.device,
+                &devices.queue,
+                &devices.allocator,
+                list,
+                viewport_size,
+                slot.0,
+                devices.generation,
+                uploads,
+            ));
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        self.painters.retain(|painter| painter.strong_count() > 0);
+        for painter in &prepared {
+            let key = painter_key(painter);
+            if !self
+                .painters
+                .iter()
+                .any(|known| known.as_ptr().cast::<()>() == key)
+            {
+                self.painters.push(Arc::downgrade(painter));
+            }
+        }
+        self.frames.defer_release(Box::new(prepared));
+    }
+
+    /// Tells every custom painter prepared on this device that is still alive that the
+    /// device is lost, so it lets go of what it made on it. The GPU must have finished
+    /// every frame.
+    fn notify_painters_of_device_loss(&mut self) {
+        for painter in std::mem::take(&mut self.painters) {
+            if let Some(painter) = painter.upgrade() {
+                painter.device_lost();
+            }
+        }
     }
 
     /// Gives `slot` a sprite heap of [`sprite_heap_capacity`] descriptors for `needed`
@@ -797,9 +900,106 @@ struct Recorder<'a> {
     textures: &'a mut Vec<Arc<AtlasGpuTexture>>,
     width: f32,
     height: f32,
+    frame_state: FrameState,
+}
+
+/// What every draw of a frame relies on and a custom painter may replace: bound at the
+/// frame's start, and again after each painter.
+#[derive(Clone, Copy)]
+struct FrameState {
+    globals: GlobalParams,
+    rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// The whole target.
+    scissor: RECT,
+    /// The paths' curves and paints, when the frame has paths.
+    path_buffers: Option<(u64, u64)>,
 }
 
 impl Recorder<'_> {
+    /// Binds the root signature, the slot's sprite heap, the globals, the paths' buffers,
+    /// the target, a scissor over all of it and the topology.
+    fn bind_frame_state(&self) {
+        let FrameState {
+            globals,
+            rtv,
+            dsv,
+            scissor,
+            path_buffers,
+        } = self.frame_state;
+        // SAFETY: the list is recording; the root signature, heap, globals and target
+        // views are valid for the calls, the heap is kept by its slot until the frame's
+        // fence, and the paths' buffers are in the frame's upload area, which lives as
+        // long.
+        unsafe {
+            self.list
+                .SetGraphicsRootSignature(&self.pipelines.root_signature);
+            self.list
+                .SetDescriptorHeaps(&[Some(self.heap.heap.clone())]);
+            self.list.SetGraphicsRoot32BitConstants(
+                ROOT_GLOBAL_PARAMS,
+                GLOBAL_PARAMS_VALUES,
+                (&raw const globals).cast(),
+                0,
+            );
+            if let Some((curves, paints)) = path_buffers {
+                self.list
+                    .SetGraphicsRootShaderResourceView(ROOT_PATH_CURVES, curves);
+                self.list
+                    .SetGraphicsRootShaderResourceView(ROOT_PATH_PAINTS, paints);
+            }
+            self.list.RSSetScissorRects(&[scissor]);
+            self.list
+                .OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+            self.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        }
+    }
+
+    /// Runs custom painters at their place in the drawing order, each scissored to its
+    /// visible bounds with the viewport at `depth`, and restores the frame's state after
+    /// each.
+    fn draw_customs(&self, customs: &[PaintCustom], depth: (f32, f32)) {
+        let viewport_size = Size {
+            width: DevicePixels(self.width as i32),
+            height: DevicePixels(self.height as i32),
+        };
+        let target = Bounds {
+            origin: Default::default(),
+            size: Size {
+                width: ScaledPixels(self.width),
+                height: ScaledPixels(self.height),
+            },
+        };
+        for custom in customs {
+            let Some(paint) = custom.painter.downcast_ref::<D3D12CustomPaint>() else {
+                continue;
+            };
+            let visible = custom
+                .bounds
+                .intersect(&custom.content_mask.bounds)
+                .intersect(&target);
+            let Some(scissor) = scissor_rect(visible, self.width, self.height) else {
+                continue;
+            };
+            // SAFETY: plain call on a recording list.
+            unsafe { self.list.RSSetScissorRects(&[scissor]) };
+            paint.0.paint(
+                self.list,
+                &D3D12CustomPaintInfo {
+                    bounds: custom.bounds,
+                    visible_bounds: visible,
+                    viewport_size,
+                    targets: D3D12CustomTargets::RENDERER,
+                },
+            );
+            self.bind_frame_state();
+            self.set_depth_range(depth.0, depth.1);
+            // SAFETY: plain call on a recording list, with the pipeline's root signature.
+            unsafe { self.list.SetPipelineState(&self.pipelines.quad) };
+        }
+    }
+
     /// Records `scene`'s batches as `gpui_renderer_d3d11`'s `render`: the opaque quads
     /// front to back first, writing depth, then every batch in order, quads at their own
     /// depth and every other batch at the depth of the quads drawn before it.
@@ -816,12 +1016,13 @@ impl Recorder<'_> {
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_depth_range(0.0, 1.0);
+            let depth_range = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                (0.0, 1.0)
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_depth_range(depth, depth);
-            }
+                (depth, depth)
+            };
+            self.set_depth_range(depth_range.0, depth_range.1);
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw(
                     &pipelines.shadow,
@@ -873,11 +1074,12 @@ impl Recorder<'_> {
                     range.start,
                     range.len(),
                 ),
-                // Surfaces are macOS's; custom paint comes with the custom paint API;
-                // native views are only composited on macOS.
-                PrimitiveBatch::Surfaces(_)
-                | PrimitiveBatch::Customs(_)
-                | PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Customs(range) => {
+                    self.draw_customs(&scene.customs[range], depth_range);
+                    Ok(())
+                }
+                // Surfaces are macOS's; native views are only composited on macOS.
+                PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => Ok(()),
             }
             .with_context(|| {
                 format!(
@@ -975,6 +1177,29 @@ impl Recorder<'_> {
         self.textures.push(texture);
         self.draw(pipeline, instances, start, count)
     }
+}
+
+/// The scissor rectangle of `visible`, rounded out to whole pixels and clamped to a
+/// `width` × `height` target; `None` when nothing of it is on the target.
+fn scissor_rect(visible: Bounds<ScaledPixels>, width: f32, height: f32) -> Option<RECT> {
+    let left = visible.origin.x.0.floor().max(0.0);
+    let top = visible.origin.y.0.floor().max(0.0);
+    let right = (visible.origin.x.0 + visible.size.width.0)
+        .ceil()
+        .min(width);
+    let bottom = (visible.origin.y.0 + visible.size.height.0)
+        .ceil()
+        .min(height);
+    // Also false for NaN.
+    if !(right > left && bottom > top) {
+        return None;
+    }
+    Some(RECT {
+        left: left as i32,
+        top: top as i32,
+        right: right as i32,
+        bottom: bottom as i32,
+    })
 }
 
 /// A frame slot's shader-visible heap of sprite texture SRVs, filled from the start each
@@ -1355,6 +1580,18 @@ impl Readback {
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )]);
         }
+    }
+
+    /// The copied pixels as an RGBA image of `width` × `height`. Only once the frame that
+    /// copied has finished.
+    #[cfg(feature = "test-support")]
+    fn image(&self, width: u32, height: u32) -> Result<image::RgbaImage> {
+        let mut pixels = self.read(width, height)?;
+        // The target is BGRA; `RgbaImage` is RGBA.
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(width, height, pixels).context("Building an image of the target")
     }
 
     /// The copied pixels, `width` × `height` of 4 bytes, rows tightly packed. Only once
