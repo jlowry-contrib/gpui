@@ -15,6 +15,9 @@ mod vulkan_context;
 mod vulkan_renderer;
 mod windowed;
 
+/// The Vulkan bindings the public API is written in (`vk::Buffer`, `vk::PresentModeKHR`, ...),
+/// as the wgpu renderer re-exports `wgpu`.
+pub use ash;
 pub use custom_paint::{
     VulkanCustomPaint, VulkanCustomPaintInfo, VulkanCustomPainter, VulkanCustomPrepare,
     VulkanCustomRenderingInfo, VulkanCustomTargets,

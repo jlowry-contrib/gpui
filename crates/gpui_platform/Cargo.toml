@@ -15,18 +15,21 @@ path = "src/gpui_platform.rs"
 doctest = false
 
 [features]
-default = ["multithreaded"]
+default = ["multithreaded", "wgpu"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]
-bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_renderer_wgpu/bench-support", "dep:gpui_cosmic_text", "font-kit"]
+bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_renderer_wgpu?/bench-support", "gpui_renderer_vulkan?/bench-support", "dep:gpui_cosmic_text", "font-kit"]
 font-kit = ["gpui_platform_macos/font-kit"]
 inspector = ["gpui/inspector"]
-test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support"]
+test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu?/test-support", "gpui_renderer_vulkan?/test-support"]
 screen-capture = ["gpui/screen-capture", "gpui_platform_macos/screen-capture", "gpui_platform_windows/screen-capture", "gpui_platform_linux/screen-capture"]
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
+# The Linux renderer: exactly one with `wayland` or `x11`. Vulkan is Wayland-only.
+wgpu = ["gpui_platform_linux/wgpu", "dep:gpui_renderer_wgpu"]
+vulkan = ["gpui_platform_linux/vulkan", "dep:gpui_renderer_vulkan"]
 
 [[bench]]
 name = "atlas_upload"
@@ -86,6 +89,7 @@ gpui_platform_linux.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_cosmic_text = { workspace = true, optional = true }
+gpui_renderer_vulkan = { workspace = true, optional = true }
 gpui_renderer_wgpu = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

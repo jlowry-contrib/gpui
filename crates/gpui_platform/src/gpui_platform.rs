@@ -105,6 +105,9 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 }
 
 /// Returns a new [`HeadlessRenderer`] for the current platform, if available.
+///
+/// On Linux it is the renderer the `vulkan` or `wgpu` feature names (Vulkan when both are on),
+/// and `None` with neither.
 #[cfg(any(feature = "bench-support", feature = "test-support"))]
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
@@ -115,13 +118,22 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
         )))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    {
+        gpui_renderer_vulkan::VulkanHeadlessRenderer::new()
+            .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wgpu", not(feature = "vulkan")))]
     {
         gpui_renderer_wgpu::WgpuHeadlessRenderer::new()
             .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(feature = "wgpu", feature = "vulkan"))
+    )))]
     {
         Ok(None)
     }

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+# Checks the Linux renderer features: `gpui_platform_linux` takes exactly one of `wgpu` and
+# `vulkan` when `wayland` or `x11` is on, Vulkan is Wayland-only, and a Vulkan build of
+# `gpui_platform` has no wgpu crates in it. Exits non-zero on the first unexpected result.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+one_renderer='gpui_platform_linux: enable exactly one renderer feature, `wgpu` or `vulkan`'
+wayland_only='gpui_platform_linux: the Vulkan renderer supports Wayland only; use `wgpu` with `x11`'
+
+expect_success () {
+    echo "check: cargo $* succeeds"
+    local output
+    if ! output=$(cargo "$@" 2>&1); then
+        echo "${output}"
+        echo "Error: cargo $* failed, expected it to succeed"
+        exit 1
+    fi
+}
+
+expect_failure () {
+    local message="$1"
+    shift
+    echo "check: cargo $* fails with: ${message}"
+    local output
+    if output=$(cargo "$@" 2>&1); then
+        echo "Error: cargo $* succeeded, expected it to fail with: ${message}"
+        exit 1
+    fi
+    if ! grep -qF -- "${message}" <<< "${output}"; then
+        echo "${output}"
+        echo "Error: cargo $* failed without: ${message}"
+        exit 1
+    fi
+}
+
+expect_no_crates () {
+    local pattern="$1"
+    shift
+    echo "check: cargo $* lists no crate matching ${pattern}"
+    local output
+    if ! output=$(cargo "$@" 2>&1); then
+        echo "${output}"
+        echo "Error: cargo $* failed"
+        exit 1
+    fi
+    local found
+    found=$(grep -E -- "${pattern}" <<< "${output}" || true)
+    if [[ -n "${found}" ]]; then
+        echo "${found}"
+        echo "Error: cargo $* lists crates matching ${pattern}"
+        exit 1
+    fi
+}
+
+expect_success check -p gpui_platform_linux
+expect_success check -p gpui_platform_linux --no-default-features --features wayland,vulkan
+expect_failure "${one_renderer}" check -p gpui_platform_linux --no-default-features --features wayland
+expect_failure "${one_renderer}" check -p gpui_platform_linux --no-default-features --features wayland,vulkan,wgpu
+expect_failure "${wayland_only}" check -p gpui_platform_linux --no-default-features --features x11,vulkan
+expect_no_crates '(^|[^[:alnum:]_-])(wgpu[[:alnum:]_-]*|naga|glow|khronos-egl) v' \
+    tree -p gpui_platform --no-default-features --features wayland,vulkan,font-kit \
+    -e normal --target x86_64-unknown-linux-gnu
+
+echo "All renderer feature checks passed."

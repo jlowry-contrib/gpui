@@ -2290,6 +2290,7 @@ dependencies = [
  "gpui_platform_macos",
  "gpui_platform_web",
  "gpui_platform_windows",
+ "gpui_renderer_vulkan",
  "gpui_renderer_wgpu",
 ]
 
@@ -2370,6 +2371,7 @@ dependencies = [
  "gpui",
  "gpui_cosmic_text",
  "gpui_http_client",
+ "gpui_renderer_vulkan",
  "gpui_renderer_wgpu",
  "gpui_util",
  "libc",

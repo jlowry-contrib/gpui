@@ -33,6 +33,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use crate::linux::renderer::{self, CompositorGpuHint, GpuContext, Renderer};
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
@@ -46,7 +47,6 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -72,7 +72,7 @@ struct RawWindow {
 
 // Safety: The raw pointers in RawWindow point to Wayland surface/display
 // which are valid for the window's lifetime. These are used only for
-// passing to wgpu which needs Send+Sync for surface creation.
+// passing to the renderer (wgpu needs Send+Sync for surface creation).
 unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
@@ -122,7 +122,7 @@ pub struct WaylandWindowState {
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    renderer: Option<Renderer>,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -564,7 +564,7 @@ impl WaylandWindowState {
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
         globals: Globals,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        gpu_context: GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
@@ -586,16 +586,15 @@ impl WaylandWindowState {
                     .display_ptr()
                     .cast::<c_void>(),
             };
-            let config = WgpuSurfaceConfig {
-                size: Size {
+            // Prefers Mailbox to avoid blocking; falls back to FIFO if Mailbox is unsupported.
+            let config = renderer::surface_config(
+                Size {
                     width: DevicePixels(f32::from(bounds.size.width) as i32),
                     height: DevicePixels(f32::from(bounds.size.height) as i32),
                 },
-                transparent: true,
-                // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
-                preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
-            };
-            WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+                true,
+            );
+            Renderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
@@ -766,6 +765,10 @@ enum FrameLoop {
     Ticking,
     RescheduleRequested,
     PresentationFailed,
+    /// The window has no area, so the draw presented nothing. Nothing is retried, and frame
+    /// requests are ignored, until a resize or scale change gives it an area
+    /// (`set_size_and_scale` parks the loop, and the configure that follows redraws).
+    NothingToPresent,
     AwaitingCallback,
     Scheduled,
     RetryScheduled,
@@ -849,7 +852,7 @@ impl WaylandWindow {
     pub fn new(
         handle: AnyWindowHandle,
         globals: Globals,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        gpu_context: GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
         client: WaylandClientStatePtr,
         params: WindowParams,
@@ -984,6 +987,11 @@ impl WaylandWindowStatePtr {
 
         let frame_loop = self.frame_loop.get();
         if frame_loop == FrameLoop::AwaitingCallback {
+            return;
+        }
+        if frame_loop == FrameLoop::NothingToPresent {
+            // Retrying can't present a zero-area window (Vulkan keeps the size; wgpu never gets
+            // here), and no frame callback comes without a present, so wait for a resize.
             return;
         }
 
@@ -1555,6 +1563,10 @@ impl WaylandWindowStatePtr {
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);
             }
+            if self.frame_loop.get() == FrameLoop::NothingToPresent {
+                // The next frame request may find an area to present.
+                self.frame_loop.set(FrameLoop::Parked);
+            }
             (state.bounds.size, state.scale)
         };
 
@@ -2091,6 +2103,13 @@ impl PlatformWindow for WaylandWindow {
             }
 
             state.redraw_requested = true;
+            return;
+        }
+
+        if renderer::has_nothing_to_present(renderer) {
+            // A zero-area window: the renderer would skip the frame and report a failure, and
+            // retrying it would poll forever. The next configure or resize redraws.
+            self.0.frame_loop.set(FrameLoop::NothingToPresent);
             return;
         }
 

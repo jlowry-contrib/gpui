@@ -39,10 +39,12 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Breaking changes
 
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
+- gpui_platform: On Linux the `wayland` and `x11` features no longer bring a renderer. Exactly one of the new `wgpu` and `vulkan` features must be on with them, or `gpui_platform_linux` fails to compile saying so. `wgpu` is in both crates' default features; a dependency with `default-features = false` that enables `wayland` or `x11` should add `wgpu` to keep its behavior.
 
 ### Added
 
 - gpui_renderer_wgpu: `WgpuHeadlessRenderer::new_premultiplied_alpha`, behind `test-support`, renders headless with premultiplied alpha, as a transparent window does.
+- gpui_platform: A `vulkan` feature draws Linux windows with `gpui_renderer_vulkan` instead of wgpu, with no wgpu crate in the build. It supports Wayland only (`vulkan` with `x11` is a compile error), and `current_headless_renderer` returns the Vulkan headless renderer when it is on.
 
 ### Changed
 

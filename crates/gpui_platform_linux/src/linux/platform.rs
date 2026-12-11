@@ -1676,7 +1676,7 @@ pub(super) fn capslock_from_xkb(keymap_state: &State) -> gpui::Capslock {
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn compositor_gpu_hint_from_dev_t(
     dev: u64,
-) -> Option<gpui_renderer_wgpu::CompositorGpuHint> {
+) -> Option<super::renderer::CompositorGpuHint> {
     fn dev_major(dev: u64) -> u32 {
         ((dev >> 8) & 0xfff) as u32 | (((dev >> 32) & !0xfff) as u32)
     }
@@ -1706,7 +1706,7 @@ pub(super) fn compositor_gpu_hint_from_dev_t(
         device_id,
     );
 
-    Some(gpui_renderer_wgpu::CompositorGpuHint {
+    Some(super::renderer::CompositorGpuHint {
         vendor_id,
         device_id,
     })
