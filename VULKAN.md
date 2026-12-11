@@ -162,8 +162,8 @@ four things:
 model:
 
 ```rust
-fn write_buffer(&mut self, buffer: vk::Buffer, offset: vk::DeviceSize, data: &[u8]) -> anyhow::Result<()>;
-fn write_image(&mut self, image: vk::Image, old_layout: vk::ImageLayout,
+unsafe fn write_buffer(&mut self, buffer: vk::Buffer, offset: vk::DeviceSize, data: &[u8]) -> anyhow::Result<()>;
+unsafe fn write_image(&mut self, image: vk::Image, old_layout: vk::ImageLayout,
     subresource: vk::ImageSubresourceLayers, offset: vk::Offset3D, extent: vk::Extent3D,
     bytes_per_row: u32, data: &[u8]) -> anyhow::Result<()>;
 ```
@@ -180,9 +180,17 @@ that frame sees the old data, the next the new.
   `old_layout` is the layout it is in now (`UNDEFINED` only when all of it is
   written). `data` holds whole rows, each `bytes_per_row` after the last, for
   every depth slice and array layer in turn.
-- Both need `TRANSFER_DST` usage. The caller's contract, which the renderer
-  can't check: the handle is a live object of `VulkanCustomPrepare::device`,
-  the region lies inside it, and `old_layout` is the layout it is really in.
+- Both are `unsafe fn`: they record a copy with raw handles, offsets and a
+  layout that the renderer can't check, so misuse is undefined behaviour. Their
+  `# Safety` sections hold the caller's contract: the handle is a live object
+  of `VulkanCustomPrepare::device`, made from its allocator or otherwise
+  valid, kept until the GPU has finished the frame; it has `TRANSFER_DST`
+  usage (and, for an image, an uncompressed format); the range or region lies
+  inside it; `old_layout` is the layout the subresource is really in; and
+  `bytes_per_row` holds whole texels covering the row. They can only be called
+  during `prepare`, which lends the `VulkanCustomPrepare`. The Direct3D 12
+  renderer's calls are to be `unsafe` too: an offset out of range is the same
+  hazard there.
 - They return `anyhow::Result<()>`: an upload can fail, for example when
   growing the area runs out of memory. The Direct3D 12 renderer's calls are
   to return the same.

@@ -176,16 +176,28 @@ impl<'a> VulkanCustomPrepare<'a> {
     }
 
     /// Copies `data` to `offset` in `buffer`, through the frame slot's upload area, and
-    /// records the copy into [`Self::command_buffer`] between barriers.
+    /// records the copy between barriers into the frame's command buffer (see
+    /// [`Self::command_buffer`]).
     ///
     /// The copy is ordered after every earlier command on the queue, so a buffer a frame
     /// still in flight reads may be written: that frame sees the old data, this one the
     /// new. Afterwards the buffer is readable by vertex input, index input and every shader
-    /// stage. `buffer` needs `TRANSFER_DST` usage.
+    /// stage.
     ///
-    /// The caller's contract, which the renderer can't check: `buffer` is a live handle of
-    /// [`Self::device`], and `offset..offset + data.len()` lies inside it.
-    pub fn write_buffer(
+    /// # Safety
+    ///
+    /// The renderer records a copy with these values and can't check them. The caller
+    /// guarantees that:
+    ///
+    /// - `buffer` is a live buffer of [`Self::device`], made from [`Self::allocator`]'s
+    ///   memory or otherwise valid, and not destroyed before the GPU has finished this
+    ///   frame (the frame slot's promise: until this slot's next `prepare`);
+    /// - `buffer` has `TRANSFER_DST` usage;
+    /// - `offset..offset + data.len()` lies inside `buffer`.
+    ///
+    /// The call can only be made during [`VulkanCustomPainter::prepare`], which lends
+    /// `self`.
+    pub unsafe fn write_buffer(
         &mut self,
         buffer: vk::Buffer,
         offset: vk::DeviceSize,
@@ -196,23 +208,37 @@ impl<'a> VulkanCustomPrepare<'a> {
     }
 
     /// Copies `data` into `extent` texels at `offset` of `image`'s `subresource`, through
-    /// the frame slot's upload area, and records the copy into [`Self::command_buffer`]
-    /// between barriers, ordered as [`Self::write_buffer`]'s.
+    /// the frame slot's upload area, and records the copy between barriers into the
+    /// frame's command buffer (see [`Self::command_buffer`]), ordered as
+    /// [`Self::write_buffer`]'s.
     ///
     /// `old_layout` is the layout the subresource is in now (`UNDEFINED` only when all of
     /// it is written); it is left in `SHADER_READ_ONLY_OPTIMAL`. `data` holds the rows of
     /// every depth slice and array layer in turn, each row starting `bytes_per_row` after
-    /// the last, a multiple of the texel size. Uncompressed formats only; `image` needs
-    /// `TRANSFER_DST` usage.
+    /// the last.
     ///
-    /// The caller's contract, which the renderer can't check: `image` is a live handle of
-    /// [`Self::device`], the region (`subresource`, `offset`, `extent`) lies inside it, and
-    /// `old_layout` is the layout the subresource is really in.
+    /// # Safety
+    ///
+    /// The renderer records a copy with these values and can't check them. The caller
+    /// guarantees that:
+    ///
+    /// - `image` is a live image of [`Self::device`], made from [`Self::allocator`]'s
+    ///   memory or otherwise valid, and not destroyed before the GPU has finished this
+    ///   frame (the frame slot's promise: until this slot's next `prepare`);
+    /// - `image` has `TRANSFER_DST` usage and an uncompressed format;
+    /// - the region (`subresource`, `offset`, `extent`) lies inside `image`;
+    /// - `old_layout` is the layout the subresource is really in, or `UNDEFINED` when the
+    ///   region is all of it;
+    /// - `bytes_per_row` is a whole number of texels covering at least `extent.width`
+    ///   texels, so every row is whole.
+    ///
+    /// The call can only be made during [`VulkanCustomPainter::prepare`], which lends
+    /// `self`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the signature shared with the Direct3D 12 renderer"
     )]
-    pub fn write_image(
+    pub unsafe fn write_image(
         &mut self,
         image: vk::Image,
         old_layout: vk::ImageLayout,
@@ -673,8 +699,10 @@ mod tests {
                     .expect("a mapped uniform buffer")[..params.len()]
                     .copy_from_slice(params);
             } else {
-                cx.write_buffer(resources.uniforms[0].buffer, 0, params)
-                    .unwrap();
+                // SAFETY: the uniform buffer is this generation's, made from the
+                // allocator with `TRANSFER_DST`, 32 bytes long, kept until the painter's
+                // `Drop` (after the frame's fence); `params` is 32 bytes at offset 0.
+                unsafe { cx.write_buffer(resources.uniforms[0].buffer, 0, params) }.unwrap();
             }
             let texel = [r, g, b, a].map(|channel| (channel * 255.0).round() as u8);
             let old_layout = if resources.image_written {
@@ -682,24 +710,31 @@ mod tests {
             } else {
                 vk::ImageLayout::UNDEFINED
             };
-            cx.write_image(
-                resources.image.image,
-                old_layout,
-                vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                vk::Offset3D::default(),
-                vk::Extent3D {
-                    width: 1,
-                    height: 1,
-                    depth: 1,
-                },
-                4,
-                &texel,
-            )
+            // SAFETY: the image is this generation's 1 × 1 `R8G8B8A8_UNORM` image, made from
+            // the allocator with `TRANSFER_DST` and kept until the painter's `Drop`; the
+            // region is all of it, so `UNDEFINED` is allowed the first time, and every
+            // later upload left it in `SHADER_READ_ONLY_OPTIMAL`; one row of 4 bytes is one
+            // whole texel.
+            unsafe {
+                cx.write_image(
+                    resources.image.image,
+                    old_layout,
+                    vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    vk::Offset3D::default(),
+                    vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    },
+                    4,
+                    &texel,
+                )
+            }
             .unwrap();
             resources.image_written = true;
             resources.current_slot = cx.frame_slot;
@@ -763,7 +798,10 @@ mod tests {
             )
             .unwrap();
             let before = cx.upload_capacity();
-            cx.write_buffer(buffer.buffer, 0, &self.data).unwrap();
+            // SAFETY: the buffer was just made from the allocator with `TRANSFER_DST` and
+            // `self.data.len()` bytes, and is kept in `self.buffer` until the painter's
+            // `Drop`, after the frame's fence.
+            unsafe { cx.write_buffer(buffer.buffer, 0, &self.data) }.unwrap();
             let after = cx.upload_capacity();
             *self.capacities.lock().unwrap() = Some((before, after));
             *self.buffer.lock().unwrap() = Some(buffer);
