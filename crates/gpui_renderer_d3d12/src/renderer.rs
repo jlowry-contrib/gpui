@@ -215,11 +215,17 @@ impl D3D12Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         if self.skip_draws {
-            // The new device's objects are made as soon as nothing holds the lost one.
-            if let Err(error) = self.ensure_gpu() {
-                log::debug!("Direct3D 12 renderer not yet rebuilt: {error:#}");
+            // The new device's objects are made as soon as nothing holds the lost one;
+            // then drawing resumes, as `mark_drawable` would. The scene may still name
+            // tiles of the emptied atlas: those sprites are skipped, and the atlas has
+            // invalidated the glyphs, so the next frame paints them again.
+            match self.ensure_gpu() {
+                Ok(_) => self.set_skip_draws(false),
+                Err(error) => {
+                    log::debug!("Direct3D 12 renderer not yet rebuilt: {error:#}");
+                    return Ok(());
+                }
             }
-            return Ok(());
         }
         if self.width == 0 || self.height == 0 {
             return Ok(());
@@ -242,7 +248,7 @@ impl D3D12Renderer {
     /// still holds the lost device), drawing stays paused and the next call tries again.
     pub fn mark_drawable(&mut self) {
         match self.ensure_gpu() {
-            Ok(_) => self.skip_draws = false,
+            Ok(_) => self.set_skip_draws(false),
             Err(error) => {
                 log::debug!("Direct3D 12 renderer not yet rebuilt, drawing paused: {error:#}")
             }
@@ -312,6 +318,28 @@ impl D3D12Renderer {
         })
     }
 
+    /// Pauses or resumes drawing, keeping the session's count of paused renderers, which
+    /// its device monitor reads to signal recovery again while any stays paused.
+    fn set_skip_draws(&mut self, skip_draws: bool) {
+        if self.skip_draws != skip_draws {
+            self.shared.count_paused(skip_draws);
+            self.skip_draws = skip_draws;
+        }
+    }
+
+    /// Recovers from a device loss: lets go of the lost device's objects unless the
+    /// renderer already draws on the session's current devices (the monitor signals
+    /// recovery again while a renderer stays paused, so this may run more than once).
+    pub(crate) fn recover(&mut self) {
+        let current = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| self.shared.is_current(gpu.devices.generation));
+        if !current {
+            self.release_device();
+        }
+    }
+
     /// Lets go of everything made on the device after a device loss, so the session can
     /// replace it: a removed Direct3D 12 device can't be replaced on its adapter while
     /// anything holds it. The new device's objects are made at the next
@@ -329,7 +357,7 @@ impl D3D12Renderer {
             drop(gpu);
         }
         self.atlas.release();
-        self.skip_draws = true;
+        self.set_skip_draws(true);
     }
 
     /// Tells the custom painters this renderer keeps that the device is lost, so they let
@@ -473,6 +501,13 @@ impl D3D12Renderer {
         self.gpu
             .as_ref()
             .map_or_else(Vec::new, |gpu| gpu.devices.debug_layer_errors())
+    }
+}
+
+impl Drop for D3D12Renderer {
+    fn drop(&mut self) {
+        // No longer a paused renderer for the device monitor to wait for.
+        self.set_skip_draws(false);
     }
 }
 

@@ -357,6 +357,121 @@ fn device_removed_recovers_with_a_new_generation() {
     assert!(recovered.lock().unwrap().is_none());
 }
 
+/// What the platform does when the monitor signals recovery: recover every window's
+/// renderer, then draw each with `mark_drawable` first (one forced render a signal).
+fn platform_recovers(snapshot: &D3D12Session, renderers: &mut [&mut crate::D3D12Renderer]) {
+    for renderer in renderers.iter_mut() {
+        snapshot.recover_renderer(renderer).unwrap();
+    }
+    for renderer in renderers.iter_mut() {
+        renderer.mark_drawable();
+    }
+}
+
+/// Something (here a fence) holds the lost device through the first rebuild, so the one
+/// forced render after the loss can't resume drawing. Once it lets go, a window drawing
+/// rebuilds and draws, and the monitor signals recovery again for a window that doesn't,
+/// with no second device loss.
+#[test]
+fn a_late_release_of_the_lost_device_still_resumes_drawing() {
+    let _one = one_renderer_at_a_time();
+    let session = D3D12Session::new_warp(true).unwrap();
+    let first_window = TestWindow::new();
+    let second_window = TestWindow::new();
+    let mut first = session
+        .create_renderer(first_window.0, font_params())
+        .unwrap();
+    let mut second = session
+        .create_renderer(second_window.0, font_params())
+        .unwrap();
+    first.resize(size(64, 48));
+    second.resize(size(96, 72));
+    for renderer in [&mut first, &mut second] {
+        renderer
+            .draw(&red_square(), WindowBackgroundAppearance::Opaque)
+            .unwrap();
+    }
+    let generation = first.device_generation().unwrap();
+
+    let signals: Arc<Mutex<Vec<D3D12Session>>> = Arc::default();
+    let mut monitor = session.device_monitor({
+        let signals = signals.clone();
+        move |session| signals.lock().unwrap().push(session.clone())
+    });
+    let take_signals = || std::mem::take(&mut *signals.lock().unwrap());
+
+    // SAFETY: plain COM calls on the renderer's valid device.
+    let late_holder: ID3D12Fence = unsafe {
+        let device = first.device().unwrap();
+        let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        // SAFETY: removing the device is what the test is for.
+        device.cast::<ID3D12Device5>().unwrap().RemoveDevice();
+        fence
+    };
+    monitor().unwrap();
+    let signalled = take_signals();
+    assert_eq!(signalled.len(), 1, "the loss was not signalled once");
+    platform_recovers(&signalled[0], &mut [&mut first, &mut second]);
+    assert_eq!(
+        first.device_generation(),
+        None,
+        "rebuilt while the fence held"
+    );
+    assert_eq!(
+        second.device_generation(),
+        None,
+        "rebuilt while the fence held"
+    );
+    first
+        .draw(&red_square(), WindowBackgroundAppearance::Opaque)
+        .unwrap();
+    assert_eq!(first.device_generation(), None);
+    monitor().unwrap();
+    assert!(take_signals().is_empty(), "signalled again within a second");
+
+    drop(late_holder);
+    // A window that draws rebuilds and draws at once.
+    first
+        .draw(&red_square(), WindowBackgroundAppearance::Opaque)
+        .unwrap();
+    assert_eq!(first.device_generation(), Some(generation + 1));
+    assert_eq!(
+        first.present_count().unwrap(),
+        1,
+        "the rebuilt window did not present"
+    );
+
+    // The other window waits for no draw: the monitor signals again, and the platform's
+    // forced render resumes it. The first renderer, already on the new device, is kept.
+    std::thread::sleep(Duration::from_millis(1100));
+    monitor().unwrap();
+    let signalled = take_signals();
+    assert_eq!(signalled.len(), 1, "no second signal for the paused window");
+    assert!(signalled[0].same_session(&session));
+    platform_recovers(&signalled[0], &mut [&mut first, &mut second]);
+    assert_eq!(
+        first.present_count().unwrap(),
+        1,
+        "the first renderer was rebuilt again"
+    );
+    assert_eq!(second.device_generation(), Some(generation + 1));
+
+    for (renderer, width, height) in [(&mut first, 64, 48), (&mut second, 96, 72)] {
+        renderer
+            .draw(&red_square(), WindowBackgroundAppearance::Opaque)
+            .unwrap();
+        let image = renderer
+            .render_to_image(&red_square(), WindowBackgroundAppearance::Opaque)
+            .unwrap();
+        assert_red_square(&image, width, height, [255; 4]);
+    }
+
+    // Every renderer draws: the monitor is quiet.
+    std::thread::sleep(Duration::from_millis(1100));
+    monitor().unwrap();
+    assert!(take_signals().is_empty(), "signalled with nothing paused");
+}
+
 #[test]
 fn gpu_specs_reports_warp_as_software() {
     let _one = one_renderer_at_a_time();

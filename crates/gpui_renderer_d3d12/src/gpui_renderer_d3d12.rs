@@ -19,7 +19,7 @@ mod window_tests;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -112,8 +112,11 @@ impl D3D12Session {
     /// Recovers one window's renderer after a device loss: it lets go of everything it made
     /// on the lost device, and makes it again on the session's next devices at its next
     /// [`mark_drawable`](D3D12Renderer::mark_drawable).
+    ///
+    /// A renderer already drawing on the session's current devices is left as it is: the
+    /// monitor signals recovery again while any renderer stays paused.
     pub fn recover_renderer(&self, renderer: &mut D3D12Renderer) -> Result<()> {
-        renderer.release_device();
+        renderer.recover();
         Ok(())
     }
 
@@ -127,12 +130,28 @@ impl D3D12Session {
     /// receives the session snapshot to recover every renderer with
     /// ([`recover_renderer`](Self::recover_renderer)); the next generation's devices are
     /// made once nothing holds the old one.
+    ///
+    /// The platform calls `mark_drawable` once a signal, so while the devices aren't
+    /// replaced yet, or any renderer stays paused (the first rebuild failed: a driver still
+    /// resetting, or something releasing the lost device late), the check signals again,
+    /// about once a second, until every renderer draws.
     pub fn device_monitor(
         &self,
         on_recovered: impl Fn(&D3D12Session) + Send + 'static,
     ) -> impl FnMut() -> Result<()> + Send + 'static {
         let graphics = self.clone();
+        let mut last_signal: Option<Instant> = None;
         move || {
+            let mut signal_again = || {
+                let now = Instant::now();
+                if last_signal.is_none_or(|last| now.duration_since(last) >= RESIGNAL_INTERVAL) {
+                    last_signal = Some(now);
+                    log::info!(
+                        "Direct3D 12 renderers still paused after a device loss; signalling recovery again."
+                    );
+                    on_recovered(&graphics);
+                }
+            };
             let Some(device) = graphics.shared.current_device() else {
                 // Lost and not yet replaced: the renderers make the new devices. A failed
                 // resize meanwhile is mended by that.
@@ -140,6 +159,7 @@ impl D3D12Session {
                     .shared
                     .invalidate_devices
                     .store(false, Ordering::Release);
+                signal_again();
                 return Ok(());
             };
             // SAFETY: plain COM call on a valid device.
@@ -152,6 +172,9 @@ impl D3D12Session {
                 .invalidate_devices
                 .swap(false, Ordering::Acquire)
             {
+                if graphics.shared.paused_renderers.load(Ordering::Acquire) > 0 {
+                    signal_again();
+                }
                 return Ok(());
             }
 
@@ -159,6 +182,7 @@ impl D3D12Session {
             std::thread::sleep(Duration::from_millis(350));
             graphics.shared.release();
             log::info!("Direct3D 12 devices released; renderers rebuild on new ones.");
+            last_signal = Some(Instant::now());
             on_recovered(&graphics);
             Ok(())
         }
@@ -170,6 +194,8 @@ impl D3D12Session {
 pub(crate) struct Shared {
     /// Set when a renderer's resize fails, for the device monitor to replace the devices.
     invalidate_devices: AtomicBool,
+    /// How many renderers are paused after a device loss, waiting to rebuild.
+    paused_renderers: AtomicUsize,
     slot: Mutex<DeviceSlot>,
     /// Makes the devices of the given generation: the first, and each after device loss.
     create_devices: fn(u64) -> Result<Devices>,
@@ -188,12 +214,17 @@ struct DeviceSlot {
 /// logged at debug level.
 const DEVICE_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often the device monitor signals recovery again while renderers stay paused after
+/// a device loss.
+const RESIGNAL_INTERVAL: Duration = Duration::from_secs(1);
+
 impl Shared {
     /// Makes the first devices (generation 0) with `create_devices`.
     pub(crate) fn new(create_devices: fn(u64) -> Result<Devices>) -> Result<Arc<Self>> {
         let devices = create_devices(0)?;
         Ok(Arc::new(Self {
             invalidate_devices: AtomicBool::new(false),
+            paused_renderers: AtomicUsize::new(0),
             slot: Mutex::new(DeviceSlot {
                 current: Some(devices),
                 next_generation: 1,
@@ -248,6 +279,24 @@ impl Shared {
     /// Lets go of the current devices after a loss.
     fn release(&self) {
         self.slot.lock().current = None;
+    }
+
+    /// Whether `generation` is that of the current devices (`false` while they are lost).
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        self.slot
+            .lock()
+            .current
+            .as_ref()
+            .is_some_and(|devices| devices.generation == generation)
+    }
+
+    /// Counts a renderer pausing (`true`) or resuming (`false`) after a device loss.
+    pub(crate) fn count_paused(&self, paused: bool) {
+        if paused {
+            self.paused_renderers.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.paused_renderers.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Asks the device monitor to replace the devices.
