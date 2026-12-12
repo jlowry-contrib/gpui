@@ -184,7 +184,7 @@ impl Drop for PowerRequest {
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
         anyhow::ensure!(
-            headless || cfg!(feature = "d3d11"),
+            headless || cfg!(any(feature = "d3d11", feature = "d3d12")),
             WINDOWING_REQUIRES_D3D11
         );
         unsafe {
@@ -1242,7 +1242,7 @@ impl WindowsPlatformInner {
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
             | WM_GPUI_DISPLAYS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
@@ -1265,7 +1265,7 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.broadcast_recovery_message(message, lparam);
                 Some(0)
@@ -1274,7 +1274,7 @@ impl WindowsPlatformInner {
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
             WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
@@ -1444,7 +1444,7 @@ impl WindowsPlatformInner {
         Some(1)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
@@ -1462,7 +1462,7 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
         let Some(windows) = self.raw_window_handles.upgrade() else {
             return;
@@ -1924,9 +1924,9 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(not(feature = "d3d11"))]
+    #[cfg(not(any(feature = "d3d11", feature = "d3d12")))]
     #[test]
-    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
+    fn test_platform_runs_headless_without_a_renderer() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
 
         use anyhow::Context as _;
@@ -1939,7 +1939,7 @@ mod tests {
 
         let error = WindowsPlatform::new(false)
             .err()
-            .context("non-headless construction should fail without d3d11")?;
+            .context("non-headless construction should fail without a renderer")?;
         assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
         let platform = Rc::new(WindowsPlatform::new(true)?);
         let environment = GraphicalEnvironment::detect();

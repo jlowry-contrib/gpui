@@ -26,14 +26,32 @@ use gpui::*;
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     subpixel_enhanced_contrast: f32,
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     is_bgr: bool,
 }
 
 #[cfg(feature = "d3d11")]
 impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
+    fn from(params: &FontRenderingParams) -> Self {
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        } = *params;
+        Self {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        }
+    }
+}
+
+#[cfg(feature = "d3d12")]
+impl From<&FontRenderingParams> for gpui_renderer_d3d12::FontRenderingParams {
     fn from(params: &FontRenderingParams) -> Self {
         let FontRenderingParams {
             gamma_ratios,
@@ -60,9 +78,9 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
         FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
             grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             subpixel_enhanced_contrast: params.GetEnhancedContrast(),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })

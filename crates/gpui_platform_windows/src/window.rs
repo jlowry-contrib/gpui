@@ -145,7 +145,7 @@ impl WindowsWindowState {
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
         let font_params = system_font_rendering_params();
-        #[cfg(feature = "d3d11")]
+        #[cfg(any(feature = "d3d11", feature = "d3d12"))]
         let font_params = font_params.into();
         let renderer = graphics.create_renderer(hwnd, font_params)?;
         let callbacks = Callbacks::default();

@@ -16,9 +16,11 @@ doctest = false
 
 [features]
 default = ["gpui/default", "d3d11"]
-# Without a renderer, the Windows platform can run headless but cannot open windows.
+# The renderer: at most one. Without one, the Windows platform can run headless but
+# cannot open windows.
 d3d11 = ["dep:gpui_renderer_d3d11"]
-test-support = ["gpui/test-support", "gpui_renderer_d3d11?/test-support"]
+d3d12 = ["dep:gpui_renderer_d3d12"]
+test-support = ["gpui/test-support", "gpui_renderer_d3d11?/test-support", "gpui_renderer_d3d12?/test-support"]
 screen-capture = ["gpui/screen-capture", "scap"]
 
 
@@ -30,6 +32,7 @@ dunce.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_renderer_d3d11 = { workspace = true, optional = true }
+gpui_renderer_d3d12 = { workspace = true, optional = true }
 gpui_util.workspace = true
 image.workspace = true
 itertools.workspace = true
