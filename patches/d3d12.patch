@@ -36,7 +36,7 @@ index 2435792c..85a388f1 100644
  name = "gpui_renderer_wgpu"
  version = "0.3.0"
 diff --git a/Cargo.toml b/Cargo.toml
-index caac7494..27c253d3 100644
+index caac7494..0b629154 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,6 +12,7 @@ members = [
@@ -62,16 +62,16 @@ index caac7494..27c253d3 100644
  foreign-types = "0.5"
  futures = "0.3.34"
  futures-concurrency = "7.7.1"
-+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "d3d12"] }
++gpu-allocator = { version = "0.28", default-features = false, features = ["std"] }
  hdrhistogram = { version = "7", default-features = false }
  heapless = "0.9.2"
  heck = "0.5"
 diff --git a/D3D12.md b/D3D12.md
 new file mode 100644
-index 00000000..dfcc2cca
+index 00000000..191c722c
 --- /dev/null
 +++ b/D3D12.md
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,312 @@
 +# GPUI on Direct3D 12
 +
 +The `d3d12` branch is the [`custom-paint`](CUSTOM_PAINT.md) branch (gpui
@@ -309,7 +309,11 @@ index 00000000..dfcc2cca
 +
 +`gpui_platform_windows` draws every window on the UI thread, so GPUI as it is
 +never meets the bug. Renderers drawing different scenes on several threads at
-+once may crash on WARP; the crate's own tests take one renderer at a time.
++once may crash on WARP. The crate's own tests take one device at a time
++(`one_device_test_at_a_time`, held by every test that makes a device), which
++also keeps a test that removes its device from removing the others': a device
++is a per-adapter singleton. So the plain `cargo test` runs them in parallel
++safely.
 +
 +## Known limitations
 +
@@ -342,7 +346,10 @@ index 00000000..dfcc2cca
 +- the `#[cfg]` lines of `gpui_platform_windows`'s `graphics.rs`, `events.rs`,
 +  `window.rs`, `platform.rs` and `direct_write.rs`;
 +- the features in `gpui_platform_windows`'s and `gpui_platform`'s
-+  `Cargo.toml`, the workspace `Cargo.toml` and `Cargo.lock`.
++  `Cargo.toml`, the workspace `Cargo.toml` and `Cargo.lock`. The workspace's
++  `gpu-allocator` takes only `std`; each renderer crate adds its own back end
++  (`d3d12` here, `vulkan` in `gpui_renderer_vulkan`), so neither build
++  compiles the other's.
 +
 +Then:
 +
@@ -371,6 +378,12 @@ index 00000000..dfcc2cca
 +```
 +
 +It applies to a clean `custom-paint` with `git apply`.
++
++Upstreaming it needs one CI change: upstream's Windows job runs
++`cargo clippy --workspace --all-features`, which turns on both `d3d11` and
++`d3d12` and so meets the "choose one renderer: d3d11 or d3d12" error, as the
++Linux job meets the `wgpu`/`vulkan` one with the Vulkan patch; each job must
++name its features.
 diff --git a/RELEASE_NOTES.md b/RELEASE_NOTES.md
 index ebb90e88..326d7009 100644
 --- a/RELEASE_NOTES.md
@@ -681,7 +694,7 @@ index 24677fa7..683dcc16 100644
          let callbacks = Callbacks::default();
 diff --git a/crates/gpui_renderer_d3d12/Cargo.toml b/crates/gpui_renderer_d3d12/Cargo.toml
 new file mode 100644
-index 00000000..8f0cc8ab
+index 00000000..841580e3
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/Cargo.toml
 @@ -0,0 +1,51 @@
@@ -707,7 +720,7 @@ index 00000000..8f0cc8ab
 +[target.'cfg(target_os = "windows")'.dependencies]
 +anyhow.workspace = true
 +etagere.workspace = true
-+gpu-allocator.workspace = true
++gpu-allocator = { workspace = true, features = ["d3d12"] }
 +gpui.workspace = true
 +gpui_util.workspace = true
 +image = { workspace = true, optional = true }
@@ -914,10 +927,10 @@ index 00000000..e0ebdbb3
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/atlas.rs b/crates/gpui_renderer_d3d12/src/atlas.rs
 new file mode 100644
-index 00000000..f8d9f20e
+index 00000000..dacd3362
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/atlas.rs
-@@ -0,0 +1,1011 @@
+@@ -0,0 +1,1019 @@
 +//! The sprite atlas: glyphs, SVGs and images packed into textures, ported from
 +//! `gpui_renderer_d3d11`'s `DirectXAtlas`.
 +//!
@@ -1608,6 +1621,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn test_remove_deallocates_tile_space_for_reuse() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let atlas = D3D12Atlas::new(&devices);
 +
@@ -1633,6 +1647,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn test_oversized_tiles_use_dedicated_exact_size_textures() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let atlas = D3D12Atlas::new(&devices);
 +
@@ -1654,6 +1669,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn test_tiny_tile_churn_does_not_overlap_live_tile() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let atlas = D3D12Atlas::new(&devices);
 +
@@ -1677,6 +1693,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn removed_tile_texture_waits_for_the_frame_that_used_it() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let atlas = D3D12Atlas::new(&devices);
@@ -1741,6 +1758,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn flush_outside_a_frame_is_refused_and_keeps_the_uploads() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let atlas = D3D12Atlas::new(&devices);
@@ -1766,6 +1784,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn insert_refuses_too_few_bytes() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let atlas = D3D12Atlas::new(&devices);
 +        let tile_size = size(8, 8);
@@ -1801,6 +1820,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn insert_from_another_thread_while_a_frame_records() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let atlas = Arc::new(D3D12Atlas::new(&devices));
@@ -1877,6 +1897,7 @@ index 00000000..f8d9f20e
 +
 +    #[test]
 +    fn device_lost_empties_the_atlas_and_frees_the_old_textures() {
++        let _one = crate::one_device_test_at_a_time();
 +        let old = Devices::new_warp(0).unwrap();
 +        let atlas = D3D12Atlas::new(&old);
 +        let tile = insert_tile(&atlas, make_image_key(1), size(16, 16));
@@ -1931,10 +1952,10 @@ index 00000000..f8d9f20e
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/custom_paint.rs b/crates/gpui_renderer_d3d12/src/custom_paint.rs
 new file mode 100644
-index 00000000..23b9fd7f
+index 00000000..e53a8866
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/custom_paint.rs
-@@ -0,0 +1,1736 @@
+@@ -0,0 +1,1737 @@
 +//! Application-drawn primitives: GPUI's `Window::paint_custom`, for the Direct3D 12
 +//! renderer.
 +//!
@@ -2528,7 +2549,8 @@ index 00000000..23b9fd7f
 +    use super::*;
 +    use crate::{
 +        D3D12Renderer, D3D12Session, FontRenderingParams, Shared, devices::Devices,
-+        one_renderer_at_a_time, renderer::Output, renderer::descriptor_heap, resource::GpuResource,
++        one_device_test_at_a_time, renderer::Output, renderer::descriptor_heap,
++        resource::GpuResource,
 +    };
 +
 +    const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -3079,7 +3101,7 @@ index 00000000..23b9fd7f
 +
 +    #[test]
 +    fn custom_paint_draws_inside_its_bounds_only() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let fill = Fill::new(GREEN_F);
 +        let mut scene = Scene::default();
@@ -3098,7 +3120,7 @@ index 00000000..23b9fd7f
 +
 +    #[test]
 +    fn custom_paint_is_clipped_to_its_content_mask() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let fill = Fill::new(GREEN_F);
 +        let mut scene = Scene::default();
@@ -3119,7 +3141,7 @@ index 00000000..23b9fd7f
 +    /// clamped to the target, and a primitive wholly outside it is never painted.
 +    #[test]
 +    fn custom_paint_partly_off_the_target_draws_its_visible_part() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let fill = Fill::new(GREEN_F);
 +        let outside = Fill::new(RED_F);
@@ -3144,7 +3166,7 @@ index 00000000..23b9fd7f
 +
 +    #[test]
 +    fn custom_paint_keeps_its_place_in_the_drawing_order() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let fill = Fill::new(GREEN_F);
 +        let mut scene = Scene::default();
@@ -3171,7 +3193,7 @@ index 00000000..23b9fd7f
 +    /// heap, topology and scissor, GPUI's quads and sprites draw as before.
 +    #[test]
 +    fn gpui_draws_normally_after_a_custom_paint() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let atlas = renderer.sprite_atlas();
 +        let tile = atlas
@@ -3229,7 +3251,7 @@ index 00000000..23b9fd7f
 +
 +    #[test]
 +    fn each_painter_prepares_once_per_frame() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let fill = Fill::new(GREEN_F);
 +        let other = Fill::new(RED_F);
@@ -3256,7 +3278,7 @@ index 00000000..23b9fd7f
 +    /// prepares only once frame 1 has finished.
 +    #[test]
 +    fn prepare_runs_after_the_slots_last_frame_finished() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (shared, mut renderer) = renderer(64, 32);
 +        renderer
 +            .draw(&Scene::default(), WindowBackgroundAppearance::Opaque)
@@ -3301,7 +3323,7 @@ index 00000000..23b9fd7f
 +    /// go of the painter.
 +    #[test]
 +    fn painter_is_kept_until_its_frames_fence() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (shared, mut renderer) = renderer(64, 32);
 +        let fill = Fill::new(GREEN_F);
 +        let scene = single_scene(fill.clone());
@@ -3350,7 +3372,7 @@ index 00000000..23b9fd7f
 +    /// previous one. The queue is held until both frames are recorded.
 +    #[test]
 +    fn write_buffer_in_prepare_changes_only_the_next_frame() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (shared, mut renderer) = renderer(64, 32);
 +        let fill = Fill::with(vec![GREEN_F, RED_F], 32.0);
 +        let scene = single_scene(fill);
@@ -3370,7 +3392,7 @@ index 00000000..23b9fd7f
 +    /// carries the new generation.
 +    #[test]
 +    fn painter_sees_new_device_generation_after_recovery() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let session = D3D12Session::new_warp(true).unwrap();
 +        let mut renderer = D3D12Renderer::new(
 +            session.shared.clone(),
@@ -3417,7 +3439,7 @@ index 00000000..23b9fd7f
 +    /// The uploads refuse, recording nothing, what they can check is wrong.
 +    #[test]
 +    fn writes_refuse_what_they_can_check() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(64, 32);
 +        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
 +        let kept: Arc<Mutex<Vec<GpuResource>>> = Arc::default();
@@ -3528,7 +3550,7 @@ index 00000000..23b9fd7f
 +    #[test]
 +    fn a_write_larger_than_the_upload_area_grows_it() {
 +        const SIZE: usize = 5 << 20;
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (_, mut renderer) = renderer(16, 16);
 +        let pages: Arc<Mutex<Option<(usize, usize)>>> = Arc::default();
 +        let kept: Arc<Mutex<Vec<GpuResource>>> = Arc::default();
@@ -3575,7 +3597,7 @@ index 00000000..23b9fd7f
 +    /// renderer until the frame's fence. The queue is held, so the frame is in flight.
 +    #[test]
 +    fn a_written_resource_dropped_in_prepare_lives_until_the_fence() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let (shared, mut renderer) = renderer(64, 32);
 +        let observer: Arc<Mutex<Option<ID3D12Resource>>> = Arc::default();
 +        let probe = Arc::new(Probe(Box::new({
@@ -3624,7 +3646,7 @@ index 00000000..23b9fd7f
 +    /// only it drew to let go of the lost device, so the session's other renderer recovers.
 +    #[test]
 +    fn a_renderer_dropped_during_a_loss_tells_its_painters() {
-+        let _one = one_renderer_at_a_time();
++        let _one = one_device_test_at_a_time();
 +        let session = D3D12Session::new_warp(true).unwrap();
 +        let new_renderer = || {
 +            D3D12Renderer::new(
@@ -3673,10 +3695,10 @@ index 00000000..23b9fd7f
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/devices.rs b/crates/gpui_renderer_d3d12/src/devices.rs
 new file mode 100644
-index 00000000..eadc93e9
+index 00000000..0e93e2a5
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/devices.rs
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,473 @@
 +//! Device choice: the adapter, the Direct3D 12 device, its direct queue and its allocator.
 +
 +use std::sync::{Arc, Mutex, OnceLock};
@@ -4096,6 +4118,7 @@ index 00000000..eadc93e9
 +
 +    #[test]
 +    fn warp_device_is_software_at_feature_level_11_0() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(7).unwrap();
 +        assert_eq!(devices.info.kind, AdapterKind::Software);
 +        assert_eq!(devices.generation, 7);
@@ -4131,6 +4154,7 @@ index 00000000..eadc93e9
 +
 +    #[test]
 +    fn new_chooses_a_device_with_an_allocator() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new(1).unwrap();
 +        assert!(!devices.info.name.is_empty());
 +        assert_eq!(devices.generation, 1);
@@ -4150,10 +4174,10 @@ index 00000000..eadc93e9
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/frames.rs b/crates/gpui_renderer_d3d12/src/frames.rs
 new file mode 100644
-index 00000000..d4b80999
+index 00000000..30f9a752
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/frames.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,338 @@
 +//! Frames in flight: a command allocator, upload area and deferred releases per frame
 +//! slot, and one fence with a value per slot.
 +
@@ -4411,6 +4435,7 @@ index 00000000..d4b80999
 +
 +    #[test]
 +    fn released_object_outlives_its_frame() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let alive = Arc::new(AtomicBool::new(true));
@@ -4440,6 +4465,7 @@ index 00000000..d4b80999
 +
 +    #[test]
 +    fn wait_idle_while_recording_is_refused_and_keeps_that_frames_objects() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let alive = Arc::new(AtomicBool::new(true));
@@ -4463,6 +4489,7 @@ index 00000000..d4b80999
 +
 +    #[test]
 +    fn wait_idle_runs_every_deferred_release_and_frames_pair_begin_with_submit() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        assert!(
@@ -4491,10 +4518,10 @@ index 00000000..d4b80999
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/gpui_renderer_d3d12.rs b/crates/gpui_renderer_d3d12/src/gpui_renderer_d3d12.rs
 new file mode 100644
-index 00000000..036a5ac2
+index 00000000..12ebf7ca
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/gpui_renderer_d3d12.rs
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,335 @@
 +//! A Direct3D 12 renderer for GPUI, ported from `gpui_renderer_d3d11`, with the same public
 +//! surface: a [`D3D12Session`] shares one device among its windows' [`D3D12Renderer`]s,
 +//! watches for device loss and rebuilds them.
@@ -4816,11 +4843,15 @@ index 00000000..036a5ac2
 +    }
 +}
 +
-+/// Keeps the tests' renderers to one at a time, from creation to drop: WARP crashes when
-+/// threads draw with different shaders at once (see [`D3D12Renderer`] and
-+/// `tests/warp_threads.rs`).
-+#[cfg(all(test, feature = "test-support"))]
-+pub(crate) fn one_renderer_at_a_time() -> std::sync::MutexGuard<'static, ()> {
++/// Keeps the tests that use a Direct3D 12 device to one at a time, from the device's
++/// creation to its drop. Taken by every test that makes devices, for two reasons:
++///
++/// - a device is a per-adapter singleton, so a test that removes its device
++///   (`RemoveDevice`) removes every other test's too;
++/// - WARP crashes when threads draw with different shaders at once (see
++///   [`D3D12Renderer`] and `tests/warp_threads.rs`).
++#[cfg(test)]
++pub(crate) fn one_device_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 +    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 +    ONE_AT_A_TIME
 +        .lock()
@@ -4828,10 +4859,10 @@ index 00000000..036a5ac2
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/pipelines.rs b/crates/gpui_renderer_d3d12/src/pipelines.rs
 new file mode 100644
-index 00000000..c9ce67b2
+index 00000000..255f6c9d
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/pipelines.rs
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,412 @@
 +//! The root signature and one pipeline state per primitive kind, with the blend, depth and
 +//! rasterizer states of `gpui_renderer_d3d11`'s.
 +//!
@@ -5238,6 +5269,7 @@ index 00000000..c9ce67b2
 +
 +    #[test]
 +    fn every_pipeline_is_created_on_warp() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        Pipelines::new(&devices.device).unwrap();
 +        assert_eq!(devices.debug_layer_errors(), Vec::<String>::new());
@@ -5245,7 +5277,7 @@ index 00000000..c9ce67b2
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/renderer.rs b/crates/gpui_renderer_d3d12/src/renderer.rs
 new file mode 100644
-index 00000000..25243a45
+index 00000000..ad7a04d3
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/renderer.rs
 @@ -0,0 +1,1955 @@
@@ -7052,7 +7084,7 @@ index 00000000..25243a45
 +            }
 +        }
 +
-+        use crate::one_renderer_at_a_time as one_at_a_time;
++        use crate::one_device_test_at_a_time as one_at_a_time;
 +
 +        fn renderer() -> D3D12Renderer {
 +            let shared = Shared::new(Devices::new_warp).unwrap();
@@ -7206,10 +7238,10 @@ index 00000000..25243a45
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/resource.rs b/crates/gpui_renderer_d3d12/src/resource.rs
 new file mode 100644
-index 00000000..57756d1a
+index 00000000..1f4c115c
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/resource.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,130 @@
 +//! Resources from the device's allocator that free their memory when dropped.
 +
 +use std::sync::{Arc, Mutex};
@@ -7292,6 +7324,7 @@ index 00000000..57756d1a
 +
 +    #[test]
 +    fn dropping_a_resource_frees_its_allocation() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let count = || {
 +            devices
@@ -9163,10 +9196,10 @@ index 00000000..aa48f80a
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/upload.rs b/crates/gpui_renderer_d3d12/src/upload.rs
 new file mode 100644
-index 00000000..7af20793
+index 00000000..7d513340
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/upload.rs
-@@ -0,0 +1,911 @@
+@@ -0,0 +1,916 @@
 +//! Per-frame upload memory and the recording of uploads: the equivalent of DirectXTK12's
 +//! `GraphicsMemory` and D3DX12's `UpdateSubresources`.
 +
@@ -9827,6 +9860,7 @@ index 00000000..7af20793
 +
 +    #[test]
 +    fn upload_larger_than_the_area_grows_it() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let size = 9 << 20;
@@ -9895,6 +9929,7 @@ index 00000000..7af20793
 +
 +    #[test]
 +    fn texture_upload_round_trips_with_unaligned_rows() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let (width, height) = (37u32, 5u32);
@@ -9971,6 +10006,7 @@ index 00000000..7af20793
 +
 +    #[test]
 +    fn texture_upload_refuses_data_that_does_not_cover_whole_rows() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let target = texture(&devices, 37, 5);
@@ -10008,6 +10044,7 @@ index 00000000..7af20793
 +
 +    #[test]
 +    fn writing_a_buffer_the_previous_frame_reads_keeps_that_frame_intact() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        let size = 4096;
@@ -10065,6 +10102,7 @@ index 00000000..7af20793
 +
 +    #[test]
 +    fn allocations_are_aligned_and_refuse_bad_alignments() {
++        let _one = crate::one_device_test_at_a_time();
 +        let devices = Devices::new_warp(0).unwrap();
 +        let mut frames = Frames::new(&devices).unwrap();
 +        frames.begin().unwrap();
@@ -10080,7 +10118,7 @@ index 00000000..7af20793
 +}
 diff --git a/crates/gpui_renderer_d3d12/src/window_tests.rs b/crates/gpui_renderer_d3d12/src/window_tests.rs
 new file mode 100644
-index 00000000..6a293dc2
+index 00000000..10bda07f
 --- /dev/null
 +++ b/crates/gpui_renderer_d3d12/src/window_tests.rs
 @@ -0,0 +1,562 @@
@@ -10104,7 +10142,7 @@ index 00000000..6a293dc2
 +};
 +use windows::core::{Interface as _, w};
 +
-+use crate::{D3D12Session, FontRenderingParams, one_renderer_at_a_time};
++use crate::{D3D12Session, FontRenderingParams, one_device_test_at_a_time};
 +
 +/// A hidden top-level window, destroyed on drop. Declare it before its renderer, so the
 +/// renderer goes first.
@@ -10249,7 +10287,7 @@ index 00000000..6a293dc2
 +
 +#[test]
 +fn resize_to_zero_then_back_draws() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(true).unwrap();
 +    let window = TestWindow::new();
 +    let mut renderer = session.create_renderer(window.0, font_params()).unwrap();
@@ -10284,7 +10322,7 @@ index 00000000..6a293dc2
 +
 +#[test]
 +fn resize_while_frames_in_flight_keeps_old_buffers_until_their_fence() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(true).unwrap();
 +    let window = TestWindow::new();
 +    let mut renderer = session.create_renderer(window.0, font_params()).unwrap();
@@ -10321,7 +10359,7 @@ index 00000000..6a293dc2
 +
 +#[test]
 +fn transparent_window_clears_to_transparent() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(false).unwrap();
 +    assert!(session.uses_direct_composition());
 +    let window = TestWindow::new();
@@ -10351,7 +10389,7 @@ index 00000000..6a293dc2
 +/// renderer in one message, then draws each with `mark_drawable` first.
 +#[test]
 +fn device_removed_recovers_with_a_new_generation() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(true).unwrap();
 +    let first_window = TestWindow::new();
 +    let second_window = TestWindow::new();
@@ -10460,7 +10498,7 @@ index 00000000..6a293dc2
 +/// render it brings resume every window, with no second device loss.
 +#[test]
 +fn a_late_release_of_the_lost_device_still_resumes_drawing() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(true).unwrap();
 +    let first_window = TestWindow::new();
 +    let second_window = TestWindow::new();
@@ -10577,7 +10615,7 @@ index 00000000..6a293dc2
 +
 +#[test]
 +fn gpu_specs_reports_warp_as_software() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(true).unwrap();
 +    let window = TestWindow::new();
 +    let renderer = session.create_renderer(window.0, font_params()).unwrap();
@@ -10597,7 +10635,7 @@ index 00000000..6a293dc2
 +
 +#[test]
 +fn two_renderers_share_a_session_and_one_can_be_dropped() {
-+    let _one = one_renderer_at_a_time();
++    let _one = one_device_test_at_a_time();
 +    let session = D3D12Session::new_warp(true).unwrap();
 +    let first_window = TestWindow::new();
 +    let second_window = TestWindow::new();
