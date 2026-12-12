@@ -64,6 +64,10 @@ and `vulkan`. `wayland` and `x11` bring only the windowing code. Wherever
 Cargo unifies features, so if any crate in the graph turns `wgpu` on beside
 `vulkan`, the build fails rather than shipping both renderers.
 
+`--all-features` turns on both `wgpu` and `vulkan` (and `vulkan` with `x11`),
+which `compile_error!` rejects; CI's `native.yml` (:95, :131) must list the
+features per renderer instead.
+
 `wgpu` is in both crates' `default` features, so a plain dependency is
 unchanged. **Migration:** a dependency with `default-features = false` that
 enables `wayland` or `x11` now has no renderer and fails to compile. Add `wgpu`
