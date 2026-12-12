@@ -404,6 +404,7 @@ mod tests {
 
     #[test]
     fn every_pipeline_is_created_on_warp() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         Pipelines::new(&devices.device).unwrap();
         assert_eq!(devices.debug_layer_errors(), Vec::<String>::new());

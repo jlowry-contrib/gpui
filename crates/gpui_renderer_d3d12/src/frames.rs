@@ -255,6 +255,7 @@ mod tests {
 
     #[test]
     fn released_object_outlives_its_frame() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let alive = Arc::new(AtomicBool::new(true));
@@ -284,6 +285,7 @@ mod tests {
 
     #[test]
     fn wait_idle_while_recording_is_refused_and_keeps_that_frames_objects() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let alive = Arc::new(AtomicBool::new(true));
@@ -307,6 +309,7 @@ mod tests {
 
     #[test]
     fn wait_idle_runs_every_deferred_release_and_frames_pair_begin_with_submit() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         assert!(

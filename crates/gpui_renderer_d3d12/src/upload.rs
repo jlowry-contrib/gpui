@@ -658,6 +658,7 @@ pub(crate) mod tests {
 
     #[test]
     fn upload_larger_than_the_area_grows_it() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let size = 9 << 20;
@@ -726,6 +727,7 @@ pub(crate) mod tests {
 
     #[test]
     fn texture_upload_round_trips_with_unaligned_rows() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let (width, height) = (37u32, 5u32);
@@ -802,6 +804,7 @@ pub(crate) mod tests {
 
     #[test]
     fn texture_upload_refuses_data_that_does_not_cover_whole_rows() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let target = texture(&devices, 37, 5);
@@ -839,6 +842,7 @@ pub(crate) mod tests {
 
     #[test]
     fn writing_a_buffer_the_previous_frame_reads_keeps_that_frame_intact() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let size = 4096;
@@ -896,6 +900,7 @@ pub(crate) mod tests {
 
     #[test]
     fn allocations_are_aligned_and_refuse_bad_alignments() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         frames.begin().unwrap();

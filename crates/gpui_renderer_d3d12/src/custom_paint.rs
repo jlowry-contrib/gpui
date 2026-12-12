@@ -591,7 +591,8 @@ mod tests {
     use super::*;
     use crate::{
         D3D12Renderer, D3D12Session, FontRenderingParams, Shared, devices::Devices,
-        one_renderer_at_a_time, renderer::Output, renderer::descriptor_heap, resource::GpuResource,
+        one_device_test_at_a_time, renderer::Output, renderer::descriptor_heap,
+        resource::GpuResource,
     };
 
     const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -1142,7 +1143,7 @@ mod tests {
 
     #[test]
     fn custom_paint_draws_inside_its_bounds_only() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let fill = Fill::new(GREEN_F);
         let mut scene = Scene::default();
@@ -1161,7 +1162,7 @@ mod tests {
 
     #[test]
     fn custom_paint_is_clipped_to_its_content_mask() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let fill = Fill::new(GREEN_F);
         let mut scene = Scene::default();
@@ -1182,7 +1183,7 @@ mod tests {
     /// clamped to the target, and a primitive wholly outside it is never painted.
     #[test]
     fn custom_paint_partly_off_the_target_draws_its_visible_part() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let fill = Fill::new(GREEN_F);
         let outside = Fill::new(RED_F);
@@ -1207,7 +1208,7 @@ mod tests {
 
     #[test]
     fn custom_paint_keeps_its_place_in_the_drawing_order() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let fill = Fill::new(GREEN_F);
         let mut scene = Scene::default();
@@ -1234,7 +1235,7 @@ mod tests {
     /// heap, topology and scissor, GPUI's quads and sprites draw as before.
     #[test]
     fn gpui_draws_normally_after_a_custom_paint() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let atlas = renderer.sprite_atlas();
         let tile = atlas
@@ -1292,7 +1293,7 @@ mod tests {
 
     #[test]
     fn each_painter_prepares_once_per_frame() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let fill = Fill::new(GREEN_F);
         let other = Fill::new(RED_F);
@@ -1319,7 +1320,7 @@ mod tests {
     /// prepares only once frame 1 has finished.
     #[test]
     fn prepare_runs_after_the_slots_last_frame_finished() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (shared, mut renderer) = renderer(64, 32);
         renderer
             .draw(&Scene::default(), WindowBackgroundAppearance::Opaque)
@@ -1364,7 +1365,7 @@ mod tests {
     /// go of the painter.
     #[test]
     fn painter_is_kept_until_its_frames_fence() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (shared, mut renderer) = renderer(64, 32);
         let fill = Fill::new(GREEN_F);
         let scene = single_scene(fill.clone());
@@ -1413,7 +1414,7 @@ mod tests {
     /// previous one. The queue is held until both frames are recorded.
     #[test]
     fn write_buffer_in_prepare_changes_only_the_next_frame() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (shared, mut renderer) = renderer(64, 32);
         let fill = Fill::with(vec![GREEN_F, RED_F], 32.0);
         let scene = single_scene(fill);
@@ -1433,7 +1434,7 @@ mod tests {
     /// carries the new generation.
     #[test]
     fn painter_sees_new_device_generation_after_recovery() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let session = D3D12Session::new_warp(true).unwrap();
         let mut renderer = D3D12Renderer::new(
             session.shared.clone(),
@@ -1480,7 +1481,7 @@ mod tests {
     /// The uploads refuse, recording nothing, what they can check is wrong.
     #[test]
     fn writes_refuse_what_they_can_check() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(64, 32);
         let errors: Arc<Mutex<Vec<String>>> = Arc::default();
         let kept: Arc<Mutex<Vec<GpuResource>>> = Arc::default();
@@ -1591,7 +1592,7 @@ mod tests {
     #[test]
     fn a_write_larger_than_the_upload_area_grows_it() {
         const SIZE: usize = 5 << 20;
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (_, mut renderer) = renderer(16, 16);
         let pages: Arc<Mutex<Option<(usize, usize)>>> = Arc::default();
         let kept: Arc<Mutex<Vec<GpuResource>>> = Arc::default();
@@ -1638,7 +1639,7 @@ mod tests {
     /// renderer until the frame's fence. The queue is held, so the frame is in flight.
     #[test]
     fn a_written_resource_dropped_in_prepare_lives_until_the_fence() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let (shared, mut renderer) = renderer(64, 32);
         let observer: Arc<Mutex<Option<ID3D12Resource>>> = Arc::default();
         let probe = Arc::new(Probe(Box::new({
@@ -1687,7 +1688,7 @@ mod tests {
     /// only it drew to let go of the lost device, so the session's other renderer recovers.
     #[test]
     fn a_renderer_dropped_during_a_loss_tells_its_painters() {
-        let _one = one_renderer_at_a_time();
+        let _one = one_device_test_at_a_time();
         let session = D3D12Session::new_warp(true).unwrap();
         let new_renderer = || {
             D3D12Renderer::new(
