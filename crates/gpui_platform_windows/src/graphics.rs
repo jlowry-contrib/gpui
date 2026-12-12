@@ -1,12 +1,20 @@
+#[cfg(all(feature = "d3d11", feature = "d3d12"))]
+compile_error!("choose one renderer: d3d11 or d3d12");
+
 #[cfg(feature = "d3d11")]
 pub(crate) use gpui_renderer_d3d11::{
     D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession,
 };
 
-#[cfg(not(feature = "d3d11"))]
+#[cfg(all(feature = "d3d12", not(feature = "d3d11")))]
+pub(crate) use gpui_renderer_d3d12::{
+    D3D12Renderer as GraphicsRenderer, D3D12Session as GraphicsSession,
+};
+
+#[cfg(not(any(feature = "d3d11", feature = "d3d12")))]
 pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
 
-#[cfg(not(feature = "d3d11"))]
+#[cfg(not(any(feature = "d3d11", feature = "d3d12")))]
 mod unavailable {
     use std::sync::Arc;
 
@@ -79,4 +87,5 @@ mod unavailable {
         }
     }
 }
-pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
+pub(crate) const WINDOWING_REQUIRES_D3D11: &str =
+    "Windows windowing requires a renderer feature: `d3d11` or `d3d12`";

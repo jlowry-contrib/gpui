@@ -39,8 +39,12 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Breaking changes
 
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
+- gpui_platform: On Windows the renderer is a feature: `d3d11` (in the default features, as before) or the new `d3d12`; both on is a compile error. The workspace takes `gpui_platform_windows` without its default features so that `d3d11` can leave the build. A dependency on `gpui_platform` with `default-features = false` now has no Windows renderer, so its windows fail to open; add `d3d11` to keep its behavior.
 
 ### Added
+
+- gpui_renderer_d3d12: A new crate, a Direct3D 12 renderer for Windows at feature level 11_0 (`D3D12Session`, `D3D12Renderer`, mirroring `gpui_renderer_d3d11`), drawing with `gpui_renderer_d3d11`'s shaders compiled for shader model 5.1. `D3D12CustomPaint` draws `Window::paint_custom` primitives with the application's own Direct3D 12 pipelines, uploading through `D3D12CustomPrepare`'s checked `write_buffer` and `write_image`; painters release their device objects in `D3D12CustomPainter::device_lost`, since Direct3D 12 makes no new device while the lost one is held. Debug builds turn on the Direct3D 12 debug layer when it is installed.
+- gpui_platform: A `d3d12` feature draws Windows windows with `gpui_renderer_d3d12` instead of Direct3D 11, with no `gpui_renderer_d3d11` in the build.
 
 ### Changed
 

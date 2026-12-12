@@ -178,7 +178,7 @@ env_logger.workspace = true
 futures-concurrency.workspace = true
 postage = { workspace = true, features = ["blocking"] }
 web-time.workspace = true
-gpui_platform = { path = "../../crates/gpui_platform", default-features = false , package = "gpui_platform", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { path = "../../crates/gpui_platform", default-features = false , package = "gpui_platform", features = ["font-kit", "wayland", "x11", "d3d11"] }
 gpui_util = { path = "../../crates/gpui_util", package = "gpui_util" }
 lyon_extra = "1.1.0"
 rand = { workspace = true, default-features = true }

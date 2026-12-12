@@ -17,7 +17,7 @@ use windows::{
     core::PCWSTR,
 };
 
-#[cfg(feature = "d3d11")]
+#[cfg(any(feature = "d3d11", feature = "d3d12"))]
 use crate::graphics::GraphicsSession;
 use crate::*;
 use gpui::*;
@@ -163,7 +163,7 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED | WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.handle_gpui_events(handle, msg, wparam, lparam)
             }
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
@@ -1340,13 +1340,13 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-            #[cfg(feature = "d3d11")]
+            #[cfg(any(feature = "d3d11", feature = "d3d12"))]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
-    #[cfg(feature = "d3d11")]
+    #[cfg(any(feature = "d3d11", feature = "d3d12"))]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
