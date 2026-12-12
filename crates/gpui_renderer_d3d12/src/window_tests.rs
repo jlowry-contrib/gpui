@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface as _, w};
 
-use crate::{D3D12Session, FontRenderingParams, one_renderer_at_a_time};
+use crate::{D3D12Session, FontRenderingParams, one_device_test_at_a_time};
 
 /// A hidden top-level window, destroyed on drop. Declare it before its renderer, so the
 /// renderer goes first.
@@ -163,7 +163,7 @@ impl QueueGate {
 
 #[test]
 fn resize_to_zero_then_back_draws() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(true).unwrap();
     let window = TestWindow::new();
     let mut renderer = session.create_renderer(window.0, font_params()).unwrap();
@@ -198,7 +198,7 @@ fn resize_to_zero_then_back_draws() {
 
 #[test]
 fn resize_while_frames_in_flight_keeps_old_buffers_until_their_fence() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(true).unwrap();
     let window = TestWindow::new();
     let mut renderer = session.create_renderer(window.0, font_params()).unwrap();
@@ -235,7 +235,7 @@ fn resize_while_frames_in_flight_keeps_old_buffers_until_their_fence() {
 
 #[test]
 fn transparent_window_clears_to_transparent() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(false).unwrap();
     assert!(session.uses_direct_composition());
     let window = TestWindow::new();
@@ -265,7 +265,7 @@ fn transparent_window_clears_to_transparent() {
 /// renderer in one message, then draws each with `mark_drawable` first.
 #[test]
 fn device_removed_recovers_with_a_new_generation() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(true).unwrap();
     let first_window = TestWindow::new();
     let second_window = TestWindow::new();
@@ -374,7 +374,7 @@ fn platform_recovers(snapshot: &D3D12Session, renderers: &mut [&mut crate::D3D12
 /// render it brings resume every window, with no second device loss.
 #[test]
 fn a_late_release_of_the_lost_device_still_resumes_drawing() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(true).unwrap();
     let first_window = TestWindow::new();
     let second_window = TestWindow::new();
@@ -491,7 +491,7 @@ fn a_late_release_of_the_lost_device_still_resumes_drawing() {
 
 #[test]
 fn gpu_specs_reports_warp_as_software() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(true).unwrap();
     let window = TestWindow::new();
     let renderer = session.create_renderer(window.0, font_params()).unwrap();
@@ -511,7 +511,7 @@ fn gpu_specs_reports_warp_as_software() {
 
 #[test]
 fn two_renderers_share_a_session_and_one_can_be_dropped() {
-    let _one = one_renderer_at_a_time();
+    let _one = one_device_test_at_a_time();
     let session = D3D12Session::new_warp(true).unwrap();
     let first_window = TestWindow::new();
     let second_window = TestWindow::new();

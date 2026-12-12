@@ -417,6 +417,7 @@ mod tests {
 
     #[test]
     fn warp_device_is_software_at_feature_level_11_0() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(7).unwrap();
         assert_eq!(devices.info.kind, AdapterKind::Software);
         assert_eq!(devices.generation, 7);
@@ -452,6 +453,7 @@ mod tests {
 
     #[test]
     fn new_chooses_a_device_with_an_allocator() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new(1).unwrap();
         assert!(!devices.info.name.is_empty());
         assert_eq!(devices.generation, 1);

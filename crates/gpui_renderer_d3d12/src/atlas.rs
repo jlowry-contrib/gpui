@@ -688,6 +688,7 @@ mod tests {
 
     #[test]
     fn test_remove_deallocates_tile_space_for_reuse() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let atlas = D3D12Atlas::new(&devices);
 
@@ -713,6 +714,7 @@ mod tests {
 
     #[test]
     fn test_oversized_tiles_use_dedicated_exact_size_textures() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let atlas = D3D12Atlas::new(&devices);
 
@@ -734,6 +736,7 @@ mod tests {
 
     #[test]
     fn test_tiny_tile_churn_does_not_overlap_live_tile() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let atlas = D3D12Atlas::new(&devices);
 
@@ -757,6 +760,7 @@ mod tests {
 
     #[test]
     fn removed_tile_texture_waits_for_the_frame_that_used_it() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let atlas = D3D12Atlas::new(&devices);
@@ -821,6 +825,7 @@ mod tests {
 
     #[test]
     fn flush_outside_a_frame_is_refused_and_keeps_the_uploads() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let atlas = D3D12Atlas::new(&devices);
@@ -846,6 +851,7 @@ mod tests {
 
     #[test]
     fn insert_refuses_too_few_bytes() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let atlas = D3D12Atlas::new(&devices);
         let tile_size = size(8, 8);
@@ -881,6 +887,7 @@ mod tests {
 
     #[test]
     fn insert_from_another_thread_while_a_frame_records() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let mut frames = Frames::new(&devices).unwrap();
         let atlas = Arc::new(D3D12Atlas::new(&devices));
@@ -957,6 +964,7 @@ mod tests {
 
     #[test]
     fn device_lost_empties_the_atlas_and_frees_the_old_textures() {
+        let _one = crate::one_device_test_at_a_time();
         let old = Devices::new_warp(0).unwrap();
         let atlas = D3D12Atlas::new(&old);
         let tile = insert_tile(&atlas, make_image_key(1), size(16, 16));

@@ -1801,7 +1801,7 @@ mod tests {
             }
         }
 
-        use crate::one_renderer_at_a_time as one_at_a_time;
+        use crate::one_device_test_at_a_time as one_at_a_time;
 
         fn renderer() -> D3D12Renderer {
             let shared = Shared::new(Devices::new_warp).unwrap();

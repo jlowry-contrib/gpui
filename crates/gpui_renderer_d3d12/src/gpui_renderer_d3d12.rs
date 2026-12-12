@@ -319,11 +319,15 @@ impl Shared {
     }
 }
 
-/// Keeps the tests' renderers to one at a time, from creation to drop: WARP crashes when
-/// threads draw with different shaders at once (see [`D3D12Renderer`] and
-/// `tests/warp_threads.rs`).
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) fn one_renderer_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+/// Keeps the tests that use a Direct3D 12 device to one at a time, from the device's
+/// creation to its drop. Taken by every test that makes devices, for two reasons:
+///
+/// - a device is a per-adapter singleton, so a test that removes its device
+///   (`RemoveDevice`) removes every other test's too;
+/// - WARP crashes when threads draw with different shaders at once (see
+///   [`D3D12Renderer`] and `tests/warp_threads.rs`).
+#[cfg(test)]
+pub(crate) fn one_device_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ONE_AT_A_TIME
         .lock()

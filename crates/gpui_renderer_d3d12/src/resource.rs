@@ -80,6 +80,7 @@ mod tests {
 
     #[test]
     fn dropping_a_resource_frees_its_allocation() {
+        let _one = crate::one_device_test_at_a_time();
         let devices = Devices::new_warp(0).unwrap();
         let count = || {
             devices
