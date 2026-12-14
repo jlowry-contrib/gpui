@@ -2313,6 +2313,16 @@ impl App {
         self.platform.prompt_for_paths(options)
     }
 
+    /// As [`Self::prompt_for_paths`], the dialog starting in `directory` on macOS, Windows and
+    /// Linux. A directory that can't be shown leaves the platform's own choice.
+    pub fn prompt_for_paths_in(
+        &self,
+        directory: &Path,
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.platform.prompt_for_paths_in(directory, options)
+    }
+
     /// Displays a platform modal for selecting a new path where a file can be saved.
     ///
     /// The provided directory will be used to set the initial location.

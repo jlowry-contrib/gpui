@@ -429,6 +429,12 @@ impl TestAppContext {
         self.test_platform.did_prompt_for_paths()
     }
 
+    /// The directory the pending path selection dialog starts in: `None` for one opened with
+    /// [`App::prompt_for_paths`]. Panics if no dialog is pending.
+    pub fn path_prompt_directory(&self) -> Option<std::path::PathBuf> {
+        self.test_platform.path_prompt_directory()
+    }
+
     /// Simulates clicking a button in an platform-level alert dialog.
     #[track_caller]
     pub fn simulate_prompt_answer(&self, button: &str) {
@@ -1577,6 +1583,25 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, Some(selected));
+    }
+
+    #[gpui::test]
+    async fn test_path_prompt_directory(cx: &mut TestAppContext) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        };
+        let _plain = cx.update(|cx| cx.prompt_for_paths(options.clone()));
+        assert_eq!(cx.path_prompt_directory(), None);
+        cx.simulate_path_prompt_response(|_| None);
+
+        let receiver = cx.update(|cx| cx.prompt_for_paths_in("/maps".as_ref(), options));
+        assert_eq!(cx.path_prompt_directory(), Some(PathBuf::from("/maps")));
+        cx.simulate_path_prompt_response(|_| Some(vec!["/maps/a".into()]));
+        let response = receiver.await.unwrap().unwrap();
+        assert_eq!(response, Some(vec![PathBuf::from("/maps/a")]));
     }
 
     #[gpui::test]

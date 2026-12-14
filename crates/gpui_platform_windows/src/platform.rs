@@ -552,6 +552,23 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     OsString::from_wide(&encoded)
 }
 
+impl WindowsPlatform {
+    /// The open dialog, starting in `directory`, or where the platform chooses.
+    fn open_dialog(
+        &self,
+        directory: Option<PathBuf>,
+        options: PathPromptOptions,
+    ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+        let owner = self
+            .find_current_active_window()
+            .and_then(|hwnd| self.window_from_hwnd(hwnd))
+            .map(|window| window.dialog_owner.clone());
+        crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
+            file_open_dialog(directory, options, Some(window))
+        })
+    }
+}
+
 impl Platform for WindowsPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -814,13 +831,15 @@ impl Platform for WindowsPlatform {
         &self,
         options: PathPromptOptions,
     ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
-        let owner = self
-            .find_current_active_window()
-            .and_then(|hwnd| self.window_from_hwnd(hwnd))
-            .map(|window| window.dialog_owner.clone());
-        crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
-            file_open_dialog(options, Some(window))
-        })
+        self.open_dialog(None, options)
+    }
+
+    fn prompt_for_paths_in(
+        &self,
+        directory: &Path,
+        options: PathPromptOptions,
+    ) -> Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.open_dialog(Some(directory.to_owned()), options)
     }
 
     fn prompt_for_new_path(
@@ -1637,6 +1656,7 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
 }
 
 fn file_open_dialog(
+    directory: Option<PathBuf>,
     options: PathPromptOptions,
     window: Option<HWND>,
 ) -> Result<Option<Vec<PathBuf>>> {
@@ -1657,6 +1677,15 @@ fn file_open_dialog(
         if let Some(prompt) = options.prompt {
             let prompt: &str = &prompt;
             folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
+        }
+
+        // A folder that can't be shown leaves the dialog where Windows starts it.
+        if let Some(directory) = directory {
+            let directory = HSTRING::from(dunce::simplified(&directory).as_os_str());
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&directory, None)
+                .and_then(|folder| folder_dialog.SetFolder(&folder))
+                .context("failed to set dialog folder")
+                .log_err();
         }
 
         if let Err(error) = folder_dialog.Show(window) {
