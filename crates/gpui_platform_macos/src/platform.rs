@@ -1468,7 +1468,11 @@ extern "C-unwind" fn should_terminate(this: &AnyObject, _: Sel, _: *mut AnyObjec
     drop(lock);
     let quit = callback();
     platform.0.lock().should_quit.get_or_insert(callback);
-    if quit { TERMINATE_NOW } else { TERMINATE_CANCEL }
+    if quit {
+        TERMINATE_NOW
+    } else {
+        TERMINATE_CANCEL
+    }
 }
 
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
