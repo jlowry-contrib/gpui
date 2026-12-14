@@ -1452,6 +1452,26 @@ impl App {
         }))
     }
 
+    /// Registers what decides whether a quit this app didn't ask for goes ahead: on macOS,
+    /// Quit in the Dock, logging out and other apps' requests. `false` refuses it, as for
+    /// unsaved changes the callback asks about; the app can then call [`App::quit`], which
+    /// is never asked about, once they are dealt with. Replaces any earlier callback. A
+    /// quit that arrives while the app is updating is refused. Other platforms never
+    /// call it.
+    pub fn on_should_quit<F>(&self, mut callback: F)
+    where
+        F: 'static + FnMut(&mut App) -> bool,
+    {
+        let app = self.this.clone();
+        self.platform.on_should_quit(Box::new(move || {
+            let Some(app) = app.upgrade() else {
+                return true;
+            };
+            app.try_borrow_mut()
+                .is_ok_and(|mut cx| cx.update(|cx| callback(cx)))
+        }));
+    }
+
     /// Gracefully quit the application via the platform's standard routine.
     pub fn quit(&self) {
         self.platform.quit();
