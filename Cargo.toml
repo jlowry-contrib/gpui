@@ -58,10 +58,10 @@ font-kit = { package = "zed-font-kit", version = "=0.3.0", default-features = fa
 scap = { default-features = false, package = "zed-scap", version = "=0.3.0" }
 wasm_thread = { version = "0.3.3", features = ["es_modules"] }
 
-accesskit = { version = "0.24.0", features = ["enumn"] }
-accesskit_macos = "0.26.0"
-accesskit_unix = "0.22"
-accesskit_windows = "0.34"
+accesskit = { version = "0.25.2", features = ["enumn"] }
+accesskit_macos = "0.27.3"
+accesskit_unix = "0.24.2"
+accesskit_windows = "0.35.3"
 anyhow = "1.0.86"
 ash = { version = "0.38", default-features = false, features = ["std", "loaded", "debug"] }
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "inhibit", "open_uri", "file_chooser", "settings"] }
