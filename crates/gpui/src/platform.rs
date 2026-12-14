@@ -486,6 +486,15 @@ pub trait Platform: 'static {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>>;
+    /// As [`Self::prompt_for_paths`], the dialog starting in `directory`. A platform that
+    /// can't do so ignores `directory`, as this default does.
+    fn prompt_for_paths_in(
+        &self,
+        _directory: &Path,
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths(options)
+    }
     fn prompt_for_new_path(
         &self,
         directory: &Path,

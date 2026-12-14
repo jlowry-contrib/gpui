@@ -507,6 +507,69 @@ impl MacPlatform {
     }
 }
 
+impl MacPlatform {
+    /// The open panel, starting in `directory`, or where AppKit chooses.
+    fn open_panel(
+        &self,
+        directory: Option<Retained<NSURL>>,
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.foreground_executor()
+            .spawn(async move {
+                // AppKit can return nil despite the nonnull annotation used by objc2's
+                // generated binding. This runs on the main thread via the foreground executor.
+                // TODO: Switch back to NSOpenPanel::openPanel when objc2-app-kit 0.4
+                // is published and adopted; it fixes the return type to be nullable:
+                // https://github.com/madsmtm/objc2/commit/b92857df57aa85dc41e9887534b1ccfa3fe902e4
+                let panel: Option<Retained<NSOpenPanel>> =
+                    unsafe { msg_send![class!(NSOpenPanel), openPanel] };
+                let Some(panel) = panel else {
+                    // The receiver may have been dropped while the panel was being created.
+                    _ = done_tx.send(Err(anyhow!("macOS could not create the open dialog")));
+                    return;
+                };
+                panel.setCanChooseDirectories(options.directories);
+                panel.setCanChooseFiles(options.files);
+                panel.setAllowsMultipleSelection(options.multiple);
+                if let Some(directory) = directory {
+                    panel.setDirectoryURL(Some(&directory));
+                }
+
+                panel.setCanCreateDirectories(true);
+                panel.setResolvesAliases(false);
+
+                let done_tx = Cell::new(Some(done_tx));
+                let handler = RcBlock::new({
+                    let panel = panel.clone();
+                    move |response: NSModalResponse| {
+                        let Some(done_tx) = done_tx.take() else {
+                            return;
+                        };
+
+                        let result = (response == NSModalResponseOK).then(|| {
+                            panel
+                                .URLs()
+                                .iter()
+                                .filter(|url| url.isFileURL())
+                                .filter_map(|url| url.to_file_path())
+                                .collect::<Vec<_>>()
+                        });
+                        _ = done_tx.send(Ok(result));
+                    }
+                });
+
+                if let Some(prompt) = options.prompt {
+                    panel.setPrompt(Some(&NSString::from_str(prompt.as_str())));
+                }
+
+                panel.beginWithCompletionHandler(&handler);
+            })
+            .detach();
+        done_rx
+    }
+}
+
 impl Platform for MacPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -869,56 +932,15 @@ impl Platform for MacPlatform {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
-        let (done_tx, done_rx) = oneshot::channel();
-        self.foreground_executor()
-            .spawn(async move {
-                // AppKit can return nil despite the nonnull annotation used by objc2's
-                // generated binding. This runs on the main thread via the foreground executor.
-                // TODO: Switch back to NSOpenPanel::openPanel when objc2-app-kit 0.4
-                // is published and adopted; it fixes the return type to be nullable:
-                // https://github.com/madsmtm/objc2/commit/b92857df57aa85dc41e9887534b1ccfa3fe902e4
-                let panel: Option<Retained<NSOpenPanel>> =
-                    unsafe { msg_send![class!(NSOpenPanel), openPanel] };
-                let Some(panel) = panel else {
-                    // The receiver may have been dropped while the panel was being created.
-                    _ = done_tx.send(Err(anyhow!("macOS could not create the open dialog")));
-                    return;
-                };
-                panel.setCanChooseDirectories(options.directories);
-                panel.setCanChooseFiles(options.files);
-                panel.setAllowsMultipleSelection(options.multiple);
+        self.open_panel(None, options)
+    }
 
-                panel.setCanCreateDirectories(true);
-                panel.setResolvesAliases(false);
-
-                let done_tx = Cell::new(Some(done_tx));
-                let handler = RcBlock::new({
-                    let panel = panel.clone();
-                    move |response: NSModalResponse| {
-                        let Some(done_tx) = done_tx.take() else {
-                            return;
-                        };
-
-                        let result = (response == NSModalResponseOK).then(|| {
-                            panel
-                                .URLs()
-                                .iter()
-                                .filter(|url| url.isFileURL())
-                                .filter_map(|url| url.to_file_path())
-                                .collect::<Vec<_>>()
-                        });
-                        _ = done_tx.send(Ok(result));
-                    }
-                });
-
-                if let Some(prompt) = options.prompt {
-                    panel.setPrompt(Some(&NSString::from_str(prompt.as_str())));
-                }
-
-                panel.beginWithCompletionHandler(&handler);
-            })
-            .detach();
-        done_rx
+    fn prompt_for_paths_in(
+        &self,
+        directory: &Path,
+        options: PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.open_panel(NSURL::from_directory_path(directory), options)
     }
 
     fn prompt_for_new_path(

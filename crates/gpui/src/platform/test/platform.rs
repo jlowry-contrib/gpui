@@ -119,6 +119,7 @@ pub(crate) struct TestPrompts {
     multiple_choice: VecDeque<TestPrompt>,
     new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
     paths: VecDeque<(
+        Option<PathBuf>,
         PathPromptOptions,
         oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
     )>,
@@ -290,7 +291,7 @@ impl TestPlatform {
         &self,
         select_paths: impl FnOnce(&PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
     ) {
-        let (options, tx) = self
+        let (_, options, tx) = self
             .prompts
             .borrow_mut()
             .paths
@@ -312,6 +313,13 @@ impl TestPlatform {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn did_prompt_for_paths(&self) -> bool {
         !self.prompts.borrow().paths.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn path_prompt_directory(&self) -> Option<PathBuf> {
+        let prompts = self.prompts.borrow();
+        let (directory, _, _) = prompts.paths.front().expect("no pending paths prompt");
+        directory.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -641,7 +649,24 @@ impl Platform for TestPlatform {
         options: crate::PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts.borrow_mut().paths.push_back((options, tx));
+        self.prompts
+            .borrow_mut()
+            .paths
+            .push_back((None, options, tx));
+        rx
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn prompt_for_paths_in(
+        &self,
+        directory: &std::path::Path,
+        options: crate::PathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
+        let (tx, rx) = oneshot::channel();
+        self.prompts
+            .borrow_mut()
+            .paths
+            .push_back((Some(directory.to_owned()), options, tx));
         rx
     }
 
